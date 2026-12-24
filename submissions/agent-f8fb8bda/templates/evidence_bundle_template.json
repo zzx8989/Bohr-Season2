@@ -1,0 +1,58 @@
+{
+  "case_id": "<replace_with_input_case_id>",
+  "title": "<concise grounded synthesis title>",
+  "status": "completed",
+  "scope_statement": "Synthesized strictly from the provided input corpus; no global completeness, global novelty, or unexecuted experimental results are claimed.",
+  "executive_summary": "<concise synthesis separating material facts, bounded inferences, and key uncertainties>",
+  "sub_questions": [],
+  "screening_log": [
+    {
+      "record_id": "R01",
+      "source_id": "S01",
+      "file_path": "sources/example.md",
+      "title": "<source title>",
+      "decision": "included",
+      "criteria_matched": ["IC1", "IC2"],
+      "reason": "<concrete rationale>",
+      "notes": ""
+    }
+  ],
+  "evidence_matrix": [
+    {
+      "evidence_id": "E01",
+      "sub_question_id": "SQ1",
+      "claim_ids": ["C01"],
+      "source_id": "S01",
+      "file_path": "sources/example.md",
+      "locator": "Section 2, L10-L14",
+      "verbatim_anchor": "<short verbatim phrase or exact metric copied from source>",
+      "extracted_finding": "<comparable structured finding>",
+      "evidence_type": "material_fact",
+      "strength": "high",
+      "applicability_boundary": "<exact condition/domain/sample bound>"
+    }
+  ],
+  "claims": [
+    {
+      "claim_id": "C01",
+      "claim_type": "material_fact",
+      "statement": "<specific grounded conclusion>",
+      "evidence_ids": ["E01"],
+      "strength": "high",
+      "boundary": "<exact applicability scope>"
+    }
+  ],
+  "conflicts": [],
+  "research_gaps": [
+    {
+      "gap_id": "G01",
+      "gap_origin": "corpus_boundary_gap",
+      "description": "<specific gap anchored to screening/evidence IDs>",
+      "supporting_refs": ["S01"],
+      "bounded_next_step": "<concrete prospective follow-up>"
+    }
+  ],
+  "uncertainty": [
+    "<explicit limitation or corpus boundary>"
+  ]
+}
