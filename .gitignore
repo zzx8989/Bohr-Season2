@@ -1,0 +1,27 @@
+# Strictly exclude local agent hooks/skills, eval harness, memory, challenge packs, docs, binaries & secrets
+.agents/
+.dsh/
+.antigravity/
+challenges/
+GEMINI.md
+desktop.ini
+*.pdf
+*.pptx
+*.docx
+*.xlsx
+*.png
+*.jpg
+*.jpeg
+*.zip
+*.tar.gz
+*.pyc
+__pycache__/
+*.jsonl
+*.log
+.env
+.env.*
+*token*
+*secret*
+*credential*
+scratch/
+tmp/
