@@ -1,0 +1,5 @@
+plan_id,version,step_id,action,depends_on,equipment_id,exclusive_booking,scheduled_start_min,scheduled_end_min,duration_min,param_name,param_value,param_unit,finite_domain_or_range,destructive_flag,sample_mass_mg,cost_item_name,unit_price,quantity,unit,line_subtotal,source_locator
+P1,v1,S01,Prepare precursor batch,,EQ_GLOVEBOX,true,0,60,60,o2_ppm,0.5,ppm,<=1.0 ppm,false,0,Precursor salt kit,85.0,2,pack,170.0,sources/protocol.md L10
+P1,v1,S02,Tube furnace calcination,S01,EQ_FURNACE_A,true,60,300,240,annealing_temp_c,450,C,{350;450;550},false,0,Furnace-A booking,60.0,4,hr,240.0,contracts/pricing.json L14
+P1,v1,S03,Powder XRD (non-destructive),S02,EQ_XRD,true,300,360,60,scan_rate_deg_min,2.0,deg/min,[1.0..5.0],false,40,XRD booking,90.0,1,hr,90.0,contracts/pricing.json L22
+P1,v1,S04,ICP-OES digestion (destructive),S03,EQ_ICP,true,360,420,60,dilution_factor,100,x,{50;100;200},true,25,ICP-OES per sample,45.0,6,sample,270.0,contracts/pricing.json L30

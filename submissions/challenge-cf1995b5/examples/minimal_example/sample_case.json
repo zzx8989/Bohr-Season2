@@ -1,0 +1,27 @@
+{
+  "case_id": "illustrative-wetlab-ic50-demo-01",
+  "title": "Illustrative Example: 96-Well Enzyme Inhibition Screening under Budget Revision",
+  "domain_profile": "wet_lab",
+  "research_goal": "Compare 4 candidate inhibitors across 5 discrete concentrations against DMSO vehicle and known positive-control inhibitor to test IC50 <= 10 uM under a prospective $900 budget cap.",
+  "prospective_contract": {
+    "budget_cap_usd": 900,
+    "plate_format_wells": 96,
+    "edge_well_exclusion": true,
+    "finite_concentration_uM": [0.1, 1.0, 5.0, 10.0, 50.0],
+    "plate_reader_window_min": [0, 360],
+    "unit_prices_usd": {
+      "96_well_plate": 18,
+      "assay_kit_per_plate": 240,
+      "plate_reader_per_hr": 50
+    }
+  },
+  "output_contract": {
+    "experimental_plan": {},
+    "candidate_plans": [],
+    "rationale_and_risks": {},
+    "confirmation_checklist": [],
+    "change_records": [],
+    "sources": [],
+    "uncertainty": []
+  }
+}

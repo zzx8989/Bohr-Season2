@@ -1,0 +1,43 @@
+{
+  "_note": "ILLUSTRATIVE PREVIEW ONLY - NOT A FORMAL TEST CASE OUTPUT",
+  "case_id": "illustrative-wetlab-ic50-demo-01",
+  "domain_profile": "wet_lab",
+  "status": "completed",
+  "recommended_plan_id": "P2",
+  "epistemic_scope": "Illustrative planning preview grounded in sample_case.json prospective contract; not a live lab inventory check, vendor quote, EHS/IRB approval, or measured IC50 response.",
+  "validation_summary": {
+    "plan_count": 3,
+    "warning_count": 1,
+    "total_parameter_violations": 0,
+    "total_booking_overlaps": 0,
+    "total_dag_cycles": 0,
+    "six_elements_complete": true,
+    "feasible_plan_ids": ["P2", "P3"]
+  },
+  "version_comparison": [
+    {
+      "from_plan": "P1",
+      "to_plan": "P2",
+      "to_version": "v2",
+      "cost_delta": -308.0,
+      "duration_delta_min": -30.0,
+      "sample_delta": -30,
+      "from_within_budget": false,
+      "to_within_budget": true,
+      "change_reason": "Reduced technical replicates from 3 to 2 and focused on 4 priority doses so total interior wells (108) fit within 2 edge-excluded 96-well plates (120 usable wells) and <= $900 budget.",
+      "inference_scope_impact": "Drops 0.1 uM lowest concentration from primary screen; sub-micromolar tail curve deferred to follow-up."
+    },
+    {
+      "from_plan": "P1",
+      "to_plan": "P3",
+      "to_version": "v3",
+      "cost_delta": -616.0,
+      "duration_delta_min": -60.0,
+      "sample_delta": -72,
+      "from_within_budget": false,
+      "to_within_budget": true,
+      "change_reason": "Single-plate Go/No-Go screening gate at 10 uM threshold (<= 60 interior wells) for ultra-low-cost triage.",
+      "inference_scope_impact": "Cannot fit full IC50 curve; only classifies pass/fail at the 10 uM decision threshold."
+    }
+  ]
+}
