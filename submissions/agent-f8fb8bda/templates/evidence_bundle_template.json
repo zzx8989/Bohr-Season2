@@ -2,34 +2,51 @@
   "case_id": "<replace_with_input_case_id>",
   "title": "<concise grounded synthesis title>",
   "status": "completed",
-  "scope_statement": "Synthesized strictly from the provided input corpus; no global completeness, global novelty, or unexecuted experimental results are claimed.",
-  "executive_summary": "<concise synthesis separating material facts, bounded inferences, and key uncertainties>",
-  "sub_questions": [],
+  "scope_statement": "Synthesized strictly from the N provided primary sources / M records; neither global literature completeness nor completed unexecuted experiments are claimed.",
+  "executive_summary": "<3-5 crisp sentences separating material facts, bounded inferences, and key uncertainties>",
+  "sub_questions": [
+    {
+      "sub_question_id": "SQ1",
+      "question": "<prerequisite scope/screening question>",
+      "dimension": "screening",
+      "depends_on": [],
+      "wave": "wave_1_prerequisite",
+      "stopping_criterion": "All primary sources screened"
+    },
+    {
+      "sub_question_id": "SQ2",
+      "question": "<comparative evidence synthesis question>",
+      "dimension": "performance",
+      "depends_on": ["SQ1"],
+      "wave": "wave_2_parallel",
+      "stopping_criterion": "All included quantitative evidence extracted"
+    }
+  ],
   "screening_log": [
     {
       "record_id": "R01",
       "source_id": "S01",
-      "file_path": "sources/example.md",
+      "file_path": "sources/S01_example.pdf",
       "title": "<source title>",
       "decision": "included",
       "criteria_matched": ["IC1", "IC2"],
-      "reason": "<concrete rationale>",
+      "reason": "<concrete criterion-linked rationale>",
       "notes": ""
     }
   ],
   "evidence_matrix": [
     {
       "evidence_id": "E01",
-      "sub_question_id": "SQ1",
+      "sub_question_id": "SQ2",
       "claim_ids": ["C01"],
       "source_id": "S01",
-      "file_path": "sources/example.md",
-      "locator": "Section 2, L10-L14",
-      "verbatim_anchor": "<short verbatim phrase or exact metric copied from source>",
-      "extracted_finding": "<comparable structured finding>",
+      "file_path": "sources/S01_example.pdf",
+      "locator": "Page 2, Section 3.1, L42-L45",
+      "verbatim_anchor": "<short verbatim phrase with exact numbers copied from source>",
+      "extracted_finding": "<comparable structured finding matching exact source numbers and units>",
       "evidence_type": "material_fact",
       "strength": "high",
-      "applicability_boundary": "<exact condition/domain/sample bound>"
+      "applicability_boundary": "<exact operating condition, sample size, or timeframe>"
     }
   ],
   "claims": [
@@ -39,20 +56,37 @@
       "statement": "<specific grounded conclusion>",
       "evidence_ids": ["E01"],
       "strength": "high",
-      "boundary": "<exact applicability scope>"
+      "boundary": "<exact applicability regime>"
     }
   ],
-  "conflicts": [],
+  "conflicts": [
+    {
+      "conflict_id": "CF01",
+      "conflict_axis": "experimental_condition",
+      "side_a": "E01 (S01): <exact finding and regime A>",
+      "side_b": "E02 (S02): <exact finding and regime B>",
+      "strength_comparison": "<directness and sample rigor comparison>",
+      "resolution": "reconciled_by_condition",
+      "applicability_conditions": "<exact condition where side A vs side B applies>"
+    }
+  ],
   "research_gaps": [
     {
       "gap_id": "G01",
       "gap_origin": "corpus_boundary_gap",
-      "description": "<specific gap anchored to screening/evidence IDs>",
-      "supporting_refs": ["S01"],
-      "bounded_next_step": "<concrete prospective follow-up>"
+      "description": "<specific gap anchored to source/evidence/conflict IDs>",
+      "supporting_refs": ["S01", "CF01"],
+      "bounded_next_step": "<concrete prospective verification step without claiming completion>"
     }
   ],
+  "bounded_proposal": {
+    "protocol_status": "PROSPECTIVE_NOT_EXECUTED",
+    "summary": "<bounded next-stage screening or verification protocol>",
+    "candidate_queries": [],
+    "constraints": {},
+    "validation_plan": []
+  },
   "uncertainty": [
-    "<explicit limitation or corpus boundary>"
+    "<explicit corpus boundary, unexecuted protocol, or methodological limitation>"
   ]
 }

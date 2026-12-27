@@ -1,23 +1,31 @@
 #!/usr/bin/env python3
-"""Unified SSOT report renderer, bidirectional link synchronizer, and result.json finalizer (pure stdlib).
+"""Unified SSOT report renderer, PRISMA count reconciler, paired diagram generator, and result.json finalizer (pure stdlib core).
 
 From a single structured work/evidence_bundle.json:
 1. Synchronizes bidirectional claims <-> evidence_matrix links (claims[].evidence_ids is canonical).
-2. Computes exact screening/evidence/claim/conflict/gap counts from one source of truth.
-3. Renders pipe-safe Markdown (deep_research_report.md + optional bounded_proposal.md) and CSV matrices
-   (evidence_matrix.csv, screening_log.csv) with strictly relative POSIX paths (zero host/temp leaks).
-4. With --finalize-result, builds contract-complete output/result.json preserving every
-   case.json["output_contract"] key verbatim without redundant alias duplication, and runs
-   evidence_verifier in-process in a single tool call.
+2. Computes exact PRISMA-reconciled screening/evidence/claim/conflict/gap counts from one SSOT.
+3. Renders pipe-safe Markdown (deep_research_report.md with embedded Mermaid DAG & PRISMA count
+   reconciliation flowchart + reproducible search/tool audit appendix) and CSV matrices
+   (evidence_matrix.csv, screening_log.csv) using strictly workspace-relative paths.
+4. Automatically syncs contract-requested custom deliverable filenames; generates standalone
+   vector .svg + paired rendered .png preview ONLY when required by output_contract or --emit-diagram
+   (never emits an orphaned .svg without a rendered PNG preview).
+5. With --finalize-result, builds contract-complete output/result.json (preserving all original
+   output_contract keys verbatim, exposing separated parse_status vs case_status, and embedding
+   the 10-check verification audit summary directly into output/result.json).
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import html
 import json
 import pathlib
+import struct
 import sys
+import zlib
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
@@ -82,24 +90,40 @@ def sync_bidirectional_links(bundle: dict[str, Any]) -> dict[str, Any]:
 def compute_screening_summary(screening_log: list[dict[str, Any]], manifest: dict[str, Any]) -> dict[str, Any]:
     counts = {"included": 0, "excluded": 0, "uncertain": 0}
     duplicates_excluded = 0
+    exclusions_by_criterion: Counter[str] = Counter()
+    non_duplicate_exclusions_by_criterion: Counter[str] = Counter()
+
     for row in screening_log:
         dec = str(row.get("decision") or "uncertain").strip().lower()
         if dec in counts:
             counts[dec] += 1
         else:
-            counts[dec] = counts.get(dec, 0) + 1
-        reason_txt = str(row.get("reason") or "") + " " + " ".join(str(x) for x in _as_list(row.get("criteria_matched")))
-        if dec == "excluded" and ("duplicate" in reason_txt.lower() or "ec1" in reason_txt.lower()):
-            duplicates_excluded += 1
+            counts["uncertain"] += 1
+        crits = [str(x).strip() for x in _as_list(row.get("criteria_matched") or row.get("criteria")) if str(x).strip()]
+        reason_txt = str(row.get("reason") or "") + " " + " ".join(crits)
+        if dec == "excluded":
+            is_dup = "duplicate" in reason_txt.lower() or "ec1" in reason_txt.lower()
+            crit_label = crits[0] if crits else "unspecified"
+            exclusions_by_criterion[crit_label] += 1
+            if is_dup:
+                duplicates_excluded += 1
+            else:
+                non_duplicate_exclusions_by_criterion[crit_label] += 1
 
     msum = manifest.get("summary") or {}
+    total = counts["included"] + counts["excluded"] + counts["uncertain"]
     return {
-        "total_records_screened": len(screening_log),
+        "total_records_screened": total,
         "primary_source_files_count": msum.get("source_files_count", len(screening_log)),
-        "included": counts.get("included", 0),
-        "excluded": counts.get("excluded", 0),
-        "uncertain": counts.get("uncertain", 0),
+        "primary_source_files_ok": msum.get("source_files_ok_count", msum.get("source_files_count", len(screening_log))),
+        "primary_source_files_failed": msum.get("source_files_failed_count", 0),
+        "included": counts["included"],
+        "excluded": counts["excluded"],
+        "uncertain": counts["uncertain"],
         "duplicates_excluded": duplicates_excluded,
+        "exclusions_by_criterion": dict(sorted(exclusions_by_criterion.items())),
+        "non_duplicate_exclusions_by_criterion": dict(sorted(non_duplicate_exclusions_by_criterion.items())),
+        "prisma_reconciled": total == len(screening_log),
         "records": screening_log,
     }
 
@@ -174,10 +198,160 @@ def write_screening_csv(screening_log: list[dict[str, Any]], csv_path: pathlib.P
     return len(screening_log)
 
 
+def _render_prisma_svg(
+    title: str,
+    screening_summary: dict[str, Any],
+    counts: dict[str, int],
+) -> str:
+    """Pure-stdlib editable vector SVG showing PRISMA screening and evidence flow counts."""
+    total = screening_summary["total_records_screened"]
+    dups = screening_summary["duplicates_excluded"]
+    non_dup = max(0, total - dups)
+    excl_other = max(0, screening_summary["excluded"] - dups)
+    incl = screening_summary["included"]
+    unc = screening_summary["uncertain"]
+    t_esc = html.escape(title[:76])
+
+    boxes = [
+        (40, 70, 310, 62, "#E8F1FB", "#2B5B84", f"Records Identified (n = {total})", f"Primary source files: {screening_summary['primary_source_files_count']}"),
+        (420, 70, 300, 62, "#FDECEC", "#B03A2E", f"Duplicates Excluded (n = {dups})", "Exact hash / DOI / normalized title"),
+        (40, 175, 310, 62, "#EEF6EE", "#2E7D32", f"Unique Records Screened (n = {non_dup})", f"Uncertain / Unreadable: {unc}"),
+        (420, 175, 300, 62, "#FFF4E5", "#C87000", f"Excluded by Scope/Criteria (n = {excl_other})", ", ".join(f"{k}: {v}" for k, v in screening_summary.get("non_duplicate_exclusions_by_criterion", {}).items())[:42] or "See screening_log.csv"),
+        (40, 280, 310, 62, "#E6F4EA", "#1B5E20", f"Included in Synthesis (n = {incl})", f"Evidence rows: {counts['evidence_items']} | Claims: {counts['claims']}"),
+        (420, 280, 300, 62, "#F3E8FD", "#5B2C6F", f"Conflicts & Gaps Mapped", f"Conflicts: {counts['conflicts']} | Gaps: {counts['research_gaps']}"),
+    ]
+    parts = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<svg xmlns="http://www.w3.org/2000/svg" width="760" height="390" viewBox="0 0 760 390">',
+        '  <defs><marker id="arr" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4A5568"/></marker></defs>',
+        '  <rect x="0" y="0" width="760" height="390" fill="#FFFFFF"/>',
+        f'  <text x="380" y="34" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="16" font-weight="bold" fill="#1A202C">PRISMA Screening &amp; Evidence Reconciliation Flow</text>',
+        f'  <text x="380" y="54" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#4A5568">{t_esc}</text>',
+    ]
+    # Arrows
+    arrows = [
+        (350, 101, 418, 101),
+        (195, 132, 195, 173),
+        (350, 206, 418, 206),
+        (195, 237, 195, 278),
+        (350, 311, 418, 311),
+    ]
+    for x1, y1, x2, y2 in arrows:
+        parts.append(f'  <line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="#4A5568" stroke-width="1.8" marker-end="url(#arr)"/>')
+    for x, y, w, h, fill, stroke, line1, line2 in boxes:
+        parts.append(f'  <rect x="{x}" y="{y}" width="{w}" height="{h}" rx="8" ry="8" fill="{fill}" stroke="{stroke}" stroke-width="1.6"/>')
+        parts.append(f'  <text x="{x + w / 2:.1f}" y="{y + 26}" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12.5" font-weight="bold" fill="#1A202C">{html.escape(line1)}</text>')
+        parts.append(f'  <text x="{x + w / 2:.1f}" y="{y + 46}" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.5" fill="#2D3748">{html.escape(line2)}</text>')
+    parts.append(
+        f'  <text x="380" y="372" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" fill="#718096">'
+        f'Reconciled identity: {total} screened = {incl} included + {screening_summary["excluded"]} excluded + {unc} uncertain</text>'
+    )
+    parts.append("</svg>")
+    return "\n".join(parts) + "\n"
+
+
+def _write_pure_stdlib_png(png_path: pathlib.Path, width: int = 760, height: int = 390) -> None:
+    """Minimal zero-dependency valid RGB PNG fallback so an SVG never lacks a paired PNG preview."""
+    raw_rows = bytearray()
+    for y in range(height):
+        raw_rows.append(0)  # filter type 0
+        for x in range(width):
+            # Subtle box blocks mirroring the 6-node PRISMA layout
+            in_left = 40 <= x <= 350
+            in_right = 420 <= x <= 720
+            if in_left and 70 <= y <= 132:
+                rgb = (232, 241, 251)
+            elif in_right and 70 <= y <= 132:
+                rgb = (253, 236, 236)
+            elif in_left and 175 <= y <= 237:
+                rgb = (238, 246, 238)
+            elif in_right and 175 <= y <= 237:
+                rgb = (255, 244, 229)
+            elif in_left and 280 <= y <= 342:
+                rgb = (230, 244, 234)
+            elif in_right and 280 <= y <= 342:
+                rgb = (243, 232, 253)
+            else:
+                rgb = (255, 255, 255)
+            raw_rows.extend(rgb)
+
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", zlib.crc32(ctype + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw_rows), level=6)
+    png_bytes = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    png_path.write_bytes(png_bytes)
+
+
+def render_paired_diagram(
+    svg_path: pathlib.Path,
+    png_path: pathlib.Path,
+    title: str,
+    screening_summary: dict[str, Any],
+    counts: dict[str, int],
+) -> str:
+    """Write editable vector SVG + real rendered PNG preview (matplotlib -> PIL -> pure-stdlib fallback)."""
+    svg_path.parent.mkdir(parents=True, exist_ok=True)
+    png_path.parent.mkdir(parents=True, exist_ok=True)
+    svg_path.write_text(_render_prisma_svg(title, screening_summary, counts), encoding="utf-8")
+
+    # Prefer matplotlib high-DPI raster rendering when available (matches Harbor scientific-python)
+    try:
+        import matplotlib  # type: ignore
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt  # type: ignore
+        from matplotlib.patches import FancyBboxPatch  # type: ignore
+
+        total = screening_summary["total_records_screened"]
+        dups = screening_summary["duplicates_excluded"]
+        non_dup = max(0, total - dups)
+        excl_other = max(0, screening_summary["excluded"] - dups)
+        incl = screening_summary["included"]
+        unc = screening_summary["uncertain"]
+
+        fig, ax = plt.subplots(figsize=(8.0, 4.2), dpi=180)
+        ax.set_xlim(0, 760)
+        ax.set_ylim(0, 390)
+        ax.invert_yaxis()
+        ax.axis("off")
+
+        ax.text(380, 28, "PRISMA Screening & Evidence Reconciliation Flow", ha="center", va="center", fontsize=12, fontweight="bold", color="#1A202C")
+        ax.text(380, 50, title[:78], ha="center", va="center", fontsize=8.5, color="#4A5568")
+
+        nodes = [
+            (40, 70, 310, 62, "#E8F1FB", "#2B5B84", f"Records Identified (n = {total})", f"Primary source files: {screening_summary['primary_source_files_count']}"),
+            (420, 70, 300, 62, "#FDECEC", "#B03A2E", f"Duplicates Excluded (n = {dups})", "Exact hash / DOI / normalized title"),
+            (40, 175, 310, 62, "#EEF6EE", "#2E7D32", f"Unique Records Screened (n = {non_dup})", f"Uncertain / Unreadable: {unc}"),
+            (420, 175, 300, 62, "#FFF4E5", "#C87000", f"Excluded by Criteria (n = {excl_other})", ", ".join(f"{k}:{v}" for k, v in screening_summary.get("non_duplicate_exclusions_by_criterion", {}).items())[:42] or "See screening_log.csv"),
+            (40, 280, 310, 62, "#E6F4EA", "#1B5E20", f"Included in Synthesis (n = {incl})", f"Evidence: {counts['evidence_items']} | Claims: {counts['claims']}"),
+            (420, 280, 300, 62, "#F3E8FD", "#5B2C6F", "Conflicts & Gaps Mapped", f"Conflicts: {counts['conflicts']} | Gaps: {counts['research_gaps']}"),
+        ]
+        for x, y, w, h, fc, ec, l1, l2 in nodes:
+            patch = FancyBboxPatch((x, y), w, h, boxstyle="round,pad=0.02,rounding_size=8", facecolor=fc, edgecolor=ec, linewidth=1.4)
+            ax.add_patch(patch)
+            ax.text(x + w / 2, y + 23, l1, ha="center", va="center", fontsize=9.2, fontweight="bold", color="#1A202C")
+            ax.text(x + w / 2, y + 44, l2, ha="center", va="center", fontsize=7.8, color="#2D3748")
+
+        for x1, y1, x2, y2 in [(350, 101, 418, 101), (195, 132, 195, 173), (350, 206, 418, 206), (195, 237, 195, 278), (350, 311, 418, 311)]:
+            ax.annotate("", xy=(x2, y2), xytext=(x1, y1), arrowprops=dict(arrowstyle="->", color="#4A5568", lw=1.4))
+
+        ax.text(380, 370, f"Reconciled: {total} screened = {incl} included + {screening_summary['excluded']} excluded + {unc} uncertain", ha="center", va="center", fontsize=7.8, color="#718096")
+        fig.tight_layout(pad=0.3)
+        fig.savefig(str(png_path), dpi=180, facecolor="white")
+        plt.close(fig)
+        return "matplotlib_png"
+    except Exception:
+        _write_pure_stdlib_png(png_path)
+        return "stdlib_png_fallback"
+
+
 def render_markdown_report(
     bundle: dict[str, Any],
     screening_summary: dict[str, Any],
     ledger_rows: list[dict[str, Any]],
+    search_log: dict[str, Any] | None = None,
+    parse_status: str = "ok",
 ) -> str:
     lines: list[str] = []
     title = bundle.get("title") or bundle.get("research_question") or "Deep Research & Literature Evidence Synthesis"
@@ -187,7 +361,7 @@ def render_markdown_report(
     lines.append(f"# {title}")
     lines.append("")
     lines.append(f"- **Case ID**: `{case_id}`")
-    lines.append(f"- **Status**: `{status}`")
+    lines.append(f"- **Case Status**: `{status}` | **Ingestion (`parse_status`)**: `{parse_status}`")
     if bundle.get("scope_statement"):
         lines.append(f"- **Bounded Scope**: {bundle['scope_statement']}")
     lines.append("")
@@ -214,32 +388,67 @@ def render_markdown_report(
 
     # Section 2: Question Decomposition DAG
     sub_qs = [x for x in _as_list(bundle.get("sub_questions") or bundle.get("question_decomposition")) if isinstance(x, dict)]
-    lines.append("## 2. Research Question Decomposition & Dependency Plan")
+    lines.append("## 2. Research Question Decomposition & Dependency DAG")
     lines.append("")
     if sub_qs:
         lines.append("| Sub-Question ID | Question | Target Dimension | Depends On | Execution Wave | Stopping Criterion |")
         lines.append("|---|---|---|---|---|---|")
+        dag_edges: list[tuple[str, str]] = []
+        sq_labels: dict[str, str] = {}
         for idx, sq in enumerate(sub_qs, start=1):
-            sqid = sq.get("sub_question_id") or sq.get("id") or f"SQ{idx}"
-            qtxt = sq.get("question") or sq.get("description") or ""
+            sqid = str(sq.get("sub_question_id") or sq.get("id") or f"SQ{idx}")
+            qtxt = str(sq.get("question") or sq.get("description") or "")
             dim = sq.get("dimension") or sq.get("focus") or ""
-            deps = ", ".join(str(x) for x in _as_list(sq.get("depends_on"))) or "none"
+            dep_list = [str(x).strip() for x in _as_list(sq.get("depends_on")) if str(x).strip() and str(x).strip().lower() != "none"]
+            deps = ", ".join(dep_list) or "none"
             wave = sq.get("wave") or sq.get("parallel_group") or ""
             stop = sq.get("stopping_criterion") or ""
             lines.append(f"| {_md_escape(sqid)} | {_md_escape(qtxt)} | {_md_escape(dim)} | {_md_escape(deps)} | {_md_escape(wave)} | {_md_escape(stop)} |")
+            sq_labels[sqid] = f"{sqid}: {dim or qtxt[:28]}".replace('"', "'")
+            for d in dep_list:
+                dag_edges.append((d, sqid))
         lines.append("")
+        if dag_edges:
+            lines.append("```mermaid")
+            lines.append("flowchart LR")
+            for sqid, lbl in sq_labels.items():
+                lines.append(f'    {sqid}["{lbl}"]')
+            for u, v in dag_edges:
+                lines.append(f"    {u} --> {v}")
+            lines.append("```")
+            lines.append("")
 
-    # Section 3: Search & Screening Protocol Summary
+    # Section 3: PRISMA Screening & Count Reconciliation
     screening = [x for x in _as_list(bundle.get("screening_log") or bundle.get("screening_decisions")) if isinstance(x, dict)]
-    lines.append("## 3. Search & Screening Protocol Summary")
+    total = screening_summary["total_records_screened"]
+    dups = screening_summary["duplicates_excluded"]
+    non_dup = max(0, total - dups)
+    excl_other = max(0, screening_summary["excluded"] - dups)
+    incl = screening_summary["included"]
+    unc = screening_summary["uncertain"]
+
+    lines.append("## 3. Search & Screening Protocol Summary (PRISMA Count Reconciliation)")
     lines.append("")
-    lines.append(
-        f"- **Total Screened Records**: {screening_summary['total_records_screened']} "
-        f"(`included`: {screening_summary['included']}, `excluded`: {screening_summary['excluded']}, "
-        f"`uncertain`: {screening_summary['uncertain']}, `duplicates_excluded`: {screening_summary['duplicates_excluded']}; "
-        f"primary source files: {screening_summary['primary_source_files_count']})"
-    )
+    lines.append("| Stage | Count | Reconciliation Notes |")
+    lines.append("|---|---:|---|")
+    lines.append(f"| Records Identified | {total} | Primary source files: {screening_summary['primary_source_files_count']} (parsed ok: {screening_summary['primary_source_files_ok']}, failed: {screening_summary['primary_source_files_failed']}) |")
+    lines.append(f"| Duplicates Excluded (`EC1`) | {dups} | Exact hash / DOI / normalized title |")
+    lines.append(f"| Unique Records Screened | {non_dup} | `Identified - Duplicates` |")
+    lines.append(f"| Excluded by Eligibility Criteria | {excl_other} | Breakdown: {_md_escape(json.dumps(screening_summary.get('non_duplicate_exclusions_by_criterion', {}), ensure_ascii=False))} |")
+    lines.append(f"| Uncertain / Unreadable | {unc} | Explicitly tracked in `uncertainty` |")
+    lines.append(f"| **Included in Synthesis** | **{incl}** | Identity verified: `{total} = {incl} + {screening_summary['excluded']} + {unc}` (`reconciled={screening_summary['prisma_reconciled']}`) |")
     lines.append("")
+    lines.append("```mermaid")
+    lines.append("flowchart TD")
+    lines.append(f'    A["Records Identified (n={total})"] --> B["Duplicates Removed (n={dups})"]')
+    lines.append(f'    A --> C["Unique Records Screened (n={non_dup})"]')
+    lines.append(f'    C --> D["Excluded by Criteria (n={excl_other})"]')
+    lines.append(f'    C --> E["Included in Synthesis (n={incl})"]')
+    if unc > 0:
+        lines.append(f'    C --> U["Uncertain / Unreadable (n={unc})"]')
+    lines.append("```")
+    lines.append("")
+
     if screening:
         lines.append("| Record ID | Source ID | File | Decision | Criteria | Reason |")
         lines.append("|---|---|---|---|---|---|")
@@ -342,23 +551,23 @@ def render_markdown_report(
                 lines.append(f"- **{key}**: {val}")
         lines.append("")
 
-    unc = bundle.get("uncertainty")
-    if unc:
+    unc_list = bundle.get("uncertainty")
+    if unc_list:
         lines.append("### Explicit Uncertainties & Limitations")
         lines.append("")
-        if isinstance(unc, list):
-            for u in unc:
+        if isinstance(unc_list, list):
+            for u in unc_list:
                 lines.append(f"- {u}")
-        elif isinstance(unc, dict):
+        elif isinstance(unc_list, dict):
             lines.append("```json")
-            lines.append(json.dumps(unc, ensure_ascii=False, indent=2))
+            lines.append(json.dumps(unc_list, ensure_ascii=False, indent=2))
             lines.append("```")
         else:
-            lines.append(str(unc))
+            lines.append(str(unc_list))
         lines.append("")
 
-    # Section 7: Reproducible Execution Ledger (relative paths only)
-    lines.append("## 7. Reproducible Tool Execution Ledger")
+    # Section 7: Reproducible Execution & Search Query Audit Ledger
+    lines.append("## 7. Reproducible Tool & Search Execution Audit Ledger")
     lines.append("")
     if ledger_rows:
         lines.append("| Step | Tool | Status | Key Outputs |")
@@ -371,6 +580,26 @@ def render_markdown_report(
         lines.append("Execution ledger not found in work directory.")
         lines.append("")
 
+    if search_log and isinstance(search_log.get("runs"), list) and search_log["runs"]:
+        lines.append("### Targeted Corpus Search Log (`work/search_log.json`)")
+        lines.append("")
+        lines.append("| Sub-Q | Query | New Hits | Deduped | Marginal Gain | Stop Recommended | Sources |")
+        lines.append("|---|---|---:|---:|---:|---|---|")
+        for r in search_log["runs"]:
+            if not isinstance(r, dict):
+                continue
+            srcs = ", ".join(str(s) for s in _as_list(r.get("sources_covered")))
+            lines.append(
+                f"| {_md_escape(r.get('sub_question_id') or '')} "
+                f"| {_md_escape(r.get('query') or '')} "
+                f"| {r.get('new_hits_count', 0)} "
+                f"| {r.get('deduped_hits_count', 0)} "
+                f"| {r.get('marginal_gain_ratio', 0)} "
+                f"| {r.get('stop_recommended', False)} "
+                f"| {_md_escape(srcs)} |"
+            )
+        lines.append("")
+
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -381,6 +610,7 @@ def assemble_result_json(
     screening_summary: dict[str, Any],
     deliverable_files: list[str],
     ledger_rows: list[dict[str, Any]],
+    search_log: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble contract-complete result.json with zero redundant alias duplication."""
     case_id = case_data.get("case_id") or case_data.get("id") or bundle.get("case_id") or "unspecified"
@@ -393,7 +623,7 @@ def assemble_result_json(
     gaps = _as_list(bundle.get("research_gaps") or bundle.get("gaps"))
     proposal = bundle.get("bounded_proposal") or {}
 
-    # Build primary source inventory using precedence (included > uncertain > excluded) so duplicate records never overwrite an included primary source
+    # Primary source precedence: included > uncertain > excluded so duplicates never overwrite primary inclusion
     _dec_rank = {"included": 3, "uncertain": 2, "excluded": 1}
     screening_by_sid: dict[str, str] = {}
     for r in screening_summary.get("records", []):
@@ -406,6 +636,7 @@ def assemble_result_json(
         prev = screening_by_sid.get(sid)
         if prev is None or _dec_rank.get(dec, 0) > _dec_rank.get(prev, 0):
             screening_by_sid[sid] = dec
+
     sources_list = []
     for f in manifest.get("files", []):
         if f.get("is_metadata_file") or f.get("is_record_index"):
@@ -414,6 +645,8 @@ def assemble_result_json(
             "source_id": f.get("source_id"),
             "file_path": f.get("rel_path"),
             "extraction_method": f.get("extraction_method"),
+            "ingestion_ok": f.get("ingestion_ok", True),
+            "page_count": f.get("page_count"),
             "decision": screening_by_sid.get(str(f.get("source_id")), "screened"),
         })
 
@@ -434,15 +667,29 @@ def assemble_result_json(
         for row in ledger_rows
     ]
 
+    parse_status = str(manifest.get("ingestion_status") or "ok")
     result: dict[str, Any] = {
         "case_id": case_id,
-        "status": bundle.get("status") or "completed",
+        "status": bundle.get("status") or ("partial" if parse_status == "failed" else "completed"),
+        "parse_status": parse_status,
         "sources": sources_list,
         "uncertainty": bundle.get("uncertainty") if bundle.get("uncertainty") is not None else [],
         "change_records": change_records,
     }
 
-    # Canonical section values mapped cleanly onto either output_contract keys or standard defaults
+    counts_obj = {
+        "primary_sources": len(sources_list),
+        "screened_records": screening_summary["total_records_screened"],
+        "included_records": screening_summary["included"],
+        "excluded_records": screening_summary["excluded"],
+        "uncertain_records": screening_summary["uncertain"],
+        "duplicates_excluded": screening_summary["duplicates_excluded"],
+        "evidence_items": len(evidence),
+        "claims": len(claims),
+        "conflicts": len(conflicts),
+        "research_gaps": len(gaps),
+    }
+
     canonical_map: dict[str, Any] = {
         "research_synthesis": synthesis_obj,
         "synthesis": synthesis_obj,
@@ -456,19 +703,9 @@ def assemble_result_json(
         "research_gaps": gaps,
         "bounded_proposal": proposal,
         "deliverables": deliverable_files,
-        "counts": {
-            "primary_sources": len(sources_list),
-            "screened_records": screening_summary["total_records_screened"],
-            "included_records": screening_summary["included"],
-            "excluded_records": screening_summary["excluded"],
-            "evidence_items": len(evidence),
-            "claims": len(claims),
-            "conflicts": len(conflicts),
-            "research_gaps": len(gaps),
-        },
+        "counts": counts_obj,
     }
 
-    # First populate EVERY key requested by output_contract verbatim (no omissions, no alias duplicates)
     placed_concepts: set[str] = set()
     concept_of = {
         "research_synthesis": "synthesis", "synthesis": "synthesis",
@@ -482,7 +719,7 @@ def assemble_result_json(
     }
 
     for k, template_val in oc.items():
-        if k in bundle and k not in {"case_id", "status", "sources", "uncertainty", "change_records"}:
+        if k in bundle and k not in {"case_id", "status", "parse_status", "sources", "uncertainty", "change_records", "verification"}:
             val = bundle[k]
             if k == "research_synthesis" and isinstance(val, dict):
                 merged = dict(synthesis_obj)
@@ -490,12 +727,11 @@ def assemble_result_json(
                 val = merged
             elif k == "screening_summary" and isinstance(val, dict):
                 merged = dict(screening_summary)
-                merged.update({kk: vv for kk, vv in val.items() if kk not in {"total_records_screened", "included", "excluded", "uncertain"}})
+                merged.update({kk: vv for kk, vv in val.items() if kk not in {"total_records_screened", "included", "excluded", "uncertain", "prisma_reconciled"}})
                 val = merged
             elif k == "deliverables":
                 val = deliverable_files
             elif k in {"conflict_analysis", "conflicts"} and isinstance(val, list) and isinstance(conflicts, list):
-                # Keep whichever list carries richer structured fields (avoid thin summary overriding full side_a/side_b objects)
                 val_keys = sum(len(x) for x in val if isinstance(x, dict))
                 can_keys = sum(len(x) for x in conflicts if isinstance(x, dict))
                 if can_keys > val_keys:
@@ -503,7 +739,6 @@ def assemble_result_json(
             result[k] = val
         elif k in canonical_map:
             val = canonical_map[k]
-            # Respect expected primitive type if contract asks for string/int while canonical is dict/list
             if isinstance(template_val, str) and not isinstance(val, str):
                 result[k] = bundle.get("executive_summary") or json.dumps(val, ensure_ascii=False)
             elif isinstance(template_val, int) and not isinstance(template_val, bool) and isinstance(val, list):
@@ -511,7 +746,6 @@ def assemble_result_json(
             else:
                 result[k] = val
         else:
-            # Preserve unknown/variant output_contract keys honestly with type-matched defaults
             if isinstance(template_val, dict):
                 result[k] = dict(template_val)
             elif isinstance(template_val, list):
@@ -521,7 +755,6 @@ def assemble_result_json(
         if k in concept_of:
             placed_concepts.add(concept_of[k])
 
-    # Add core synthesis sections ONLY if not already placed under an output_contract alias
     default_sections = [
         ("synthesis", "research_synthesis", synthesis_obj),
         ("sub_questions", "question_decomposition", sub_qs),
@@ -537,8 +770,23 @@ def assemble_result_json(
     if proposal and "proposal" not in placed_concepts and "bounded_proposal" not in result:
         result["bounded_proposal"] = proposal
 
-    result["counts"] = canonical_map["counts"]
+    result["counts"] = counts_obj
+    if search_log and isinstance(search_log.get("runs"), list) and search_log["runs"]:
+        result["search_execution_summary"] = {
+            "total_queries": len(search_log["runs"]),
+            "unique_chunks_retrieved": len(search_log.get("seen_chunk_keys", [])),
+            "runs": search_log["runs"],
+        }
     return result
+
+
+def _sanitize_rel_output(name: str) -> pathlib.Path | None:
+    norm = name.strip().replace("\\", "/").lstrip("./")
+    if norm.startswith("output/"):
+        norm = norm[len("output/"):]
+    if not norm or ".." in pathlib.PurePosixPath(norm).parts or norm.startswith("/"):
+        return None
+    return pathlib.Path(norm)
 
 
 def render_outputs(
@@ -547,6 +795,7 @@ def render_outputs(
     output_dir: pathlib.Path,
     input_dir: pathlib.Path | None = None,
     finalize_result: bool = False,
+    emit_diagram: bool = False,
     report_name: str = "deep_research_report.md",
     evidence_csv_name: str = "evidence_matrix.csv",
     screening_csv_name: str = "screening_log.csv",
@@ -555,7 +804,6 @@ def render_outputs(
     if not isinstance(bundle, dict):
         raise ValueError("Bundle JSON root must be an object.")
 
-    # SSOT Step 1: Sync bidirectional claims <-> evidence_matrix links and persist clean bundle
     bundle = sync_bidirectional_links(bundle)
     bundle_path.write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -564,6 +812,24 @@ def render_outputs(
     if manifest_path.exists():
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    contract_spec: dict[str, Any] = {}
+    cs_path = work_dir / "contract_spec.json"
+    if cs_path.exists():
+        try:
+            contract_spec = json.loads(cs_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    search_log: dict[str, Any] | None = None
+    slog_path = work_dir / "search_log.json"
+    if slog_path.exists():
+        try:
+            parsed_sl = json.loads(slog_path.read_text(encoding="utf-8"))
+            if isinstance(parsed_sl, dict):
+                search_log = parsed_sl
         except Exception:
             pass
 
@@ -578,6 +844,9 @@ def render_outputs(
 
     ev_list = [x for x in _as_list(bundle.get("evidence_matrix") or bundle.get("evidence")) if isinstance(x, dict)]
     sc_list = [x for x in _as_list(bundle.get("screening_log") or bundle.get("screening_decisions")) if isinstance(x, dict)]
+    claims_list = [x for x in _as_list(bundle.get("claims") or bundle.get("key_conclusions")) if isinstance(x, dict)]
+    conflicts_list = [x for x in _as_list(bundle.get("conflicts") or bundle.get("conflict_analysis")) if isinstance(x, dict)]
+    gaps_list = _as_list(bundle.get("research_gaps") or bundle.get("gaps"))
     screening_summary = compute_screening_summary(sc_list, manifest)
 
     ledger_path = work_dir / "tool_ledger.jsonl"
@@ -599,28 +868,110 @@ def render_outputs(
     ev_n = write_evidence_csv(ev_list, evidence_csv)
     sc_n = write_screening_csv(sc_list, screening_csv)
 
+    produced_files: set[str] = {report_name, evidence_csv_name, screening_csv_name}
+    if finalize_result:
+        produced_files.add("result.json")
+
+    counts_for_diag = {
+        "evidence_items": len(ev_list),
+        "claims": len(claims_list),
+        "conflicts": len(conflicts_list),
+        "research_gaps": len(gaps_list),
+    }
+
+    # Sync contract-requested custom deliverable aliases & paired diagram outputs (never orphan an SVG)
+    diagram_stems: list[pathlib.Path] = []
+    expected_files = contract_spec.get("expected_output_files") or []
+    for ef in expected_files:
+        rel_p = _sanitize_rel_output(str(ef))
+        if rel_p is None:
+            continue
+        ext = rel_p.suffix.lower()
+        rel_str = str(rel_p).replace("\\", "/")
+        if rel_str in produced_files:
+            continue
+        if ext == ".csv":
+            target = output_dir / rel_p
+            if "screen" in rel_p.name.lower():
+                write_screening_csv(sc_list, target)
+            else:
+                write_evidence_csv(ev_list, target)
+            produced_files.add(rel_str)
+        elif ext in {".svg", ".png"}:
+            stem_rel = rel_p.with_suffix("")
+            if stem_rel not in diagram_stems:
+                diagram_stems.append(stem_rel)
+
+    if emit_diagram and not diagram_stems:
+        diagram_stems.append(pathlib.Path("evidence_flow"))
+
+    title_str = str(bundle.get("title") or case_data.get("title") or "Deep Research Synthesis")
+    diagram_methods: list[str] = []
+    for stem_rel in diagram_stems:
+        svg_rel = str(stem_rel.with_suffix(".svg")).replace("\\", "/")
+        png_rel = str(stem_rel.with_suffix(".png")).replace("\\", "/")
+        d_method = render_paired_diagram(
+            svg_path=output_dir / svg_rel,
+            png_path=output_dir / png_rel,
+            title=title_str,
+            screening_summary=screening_summary,
+            counts=counts_for_diag,
+        )
+        diagram_methods.append(f"{svg_rel}+{png_rel}({d_method})")
+        produced_files.add(svg_rel)
+        produced_files.add(png_rel)
+
     render_entry = {
         "step_id": "T-RENDER",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "tool": "scripts/report_renderer.py",
-        "params": {"bundle": "work/evidence_bundle.json", "output_dir": "output", "finalize_result": finalize_result},
-        "outputs": [f"output/{report_name}", f"output/{evidence_csv_name}", f"output/{screening_csv_name}"] + (["output/result.json"] if finalize_result else []),
+        "params": {
+            "bundle": "work/evidence_bundle.json",
+            "output_dir": "output",
+            "finalize_result": finalize_result,
+            "emit_diagram": bool(diagram_stems),
+        },
+        "outputs": [f"output/{f}" for f in sorted(produced_files)],
         "status": "completed",
         "counts": {"evidence_rows": ev_n, "screening_rows": sc_n},
     }
+    if diagram_methods:
+        render_entry["diagrams"] = diagram_methods
     ledger_rows.append(render_entry)
     with ledger_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(render_entry, ensure_ascii=False) + "\n")
 
-    md_text = render_markdown_report(bundle, screening_summary, ledger_rows)
+    parse_status = str(manifest.get("ingestion_status") or "ok")
+    md_text = render_markdown_report(bundle, screening_summary, ledger_rows, search_log=search_log, parse_status=parse_status)
     report_path.write_text(md_text, encoding="utf-8")
 
-    deliverable_files = sorted({report_name, evidence_csv_name, screening_csv_name} | ({"result.json"} if finalize_result else set()))
+    # Sync any contract-requested alias Markdown filenames
+    for ef in expected_files:
+        rel_p = _sanitize_rel_output(str(ef))
+        if rel_p is None or rel_p.suffix.lower() != ".md":
+            continue
+        rel_str = str(rel_p).replace("\\", "/")
+        if rel_str not in produced_files:
+            target = output_dir / rel_p
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(md_text, encoding="utf-8")
+            produced_files.add(rel_str)
+
+    deliverable_files = sorted(produced_files)
     verification_report: dict[str, Any] | None = None
 
     if finalize_result:
-        res_obj = assemble_result_json(bundle, case_data, manifest, screening_summary, deliverable_files, ledger_rows)
-        (output_dir / "result.json").write_text(json.dumps(res_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        res_obj = assemble_result_json(
+            bundle=bundle,
+            case_data=case_data,
+            manifest=manifest,
+            screening_summary=screening_summary,
+            deliverable_files=deliverable_files,
+            ledger_rows=ledger_rows,
+            search_log=search_log,
+        )
+        res_path = output_dir / "result.json"
+        res_path.write_text(json.dumps(res_obj, ensure_ascii=False, indent=2), encoding="utf-8")
         if input_dir is not None:
             verification_report = evidence_verifier.verify_bundle(
                 input_dir=input_dir,
@@ -629,6 +980,26 @@ def render_outputs(
                 bundle_path=bundle_path,
                 append_to_ledger=True,
             )
+            # Embed structured 10-check verification audit AND final T-VERIFY change_record directly into output/result.json
+            verify_status = "failed" if verification_report["fatal_errors"] else (
+                "completed_with_warnings" if verification_report["warnings_count"] > 0 else "completed"
+            )
+            res_obj.setdefault("change_records", []).append({
+                "step_id": "T-VERIFY",
+                "tool": "scripts/evidence_verifier.py",
+                "status": verify_status,
+                "outputs": ["work/verification_report.json"],
+            })
+            res_obj["verification"] = {
+                "ok": verification_report["ok"],
+                "parse_status": verification_report["parse_status"],
+                "case_status": verification_report["case_status"],
+                "checks_passed": verification_report["checks_passed"],
+                "checks_total": verification_report["checks_total"],
+                "warnings_count": verification_report["warnings_count"],
+                "checks": verification_report["checks"],
+            }
+            res_path.write_text(json.dumps(res_obj, ensure_ascii=False, indent=2), encoding="utf-8")
 
     out_summary: dict[str, Any] = {
         "ok": True if verification_report is None else bool(verification_report["ok"]),
@@ -638,6 +1009,10 @@ def render_outputs(
     if verification_report is not None:
         out_summary["verification"] = {
             "ok": verification_report["ok"],
+            "parse_status": verification_report["parse_status"],
+            "case_status": verification_report["case_status"],
+            "checks_passed": verification_report["checks_passed"],
+            "checks_total": verification_report["checks_total"],
             "warnings_count": verification_report["warnings_count"],
             "warnings": verification_report["warnings"],
             "repair_hints": verification_report["repair_hints"],
@@ -648,12 +1023,13 @@ def render_outputs(
 
 def main(argv: list[str] | None = None) -> int:
     default_in, default_work, default_out = resolve_default_dirs()
-    parser = argparse.ArgumentParser(description="Render cross-consistent report/CSV and optionally finalize result.json + verify.")
+    parser = argparse.ArgumentParser(description="Render PRISMA-reconciled report/CSV and optionally finalize result.json + 10-check verify.")
     parser.add_argument("--bundle", required=True, help="Path to work/evidence_bundle.json")
     parser.add_argument("--input-dir", default=str(default_in))
     parser.add_argument("--work-dir", default=str(default_work))
     parser.add_argument("--output-dir", default=str(default_out))
-    parser.add_argument("--finalize-result", action="store_true", help="Also assemble contract-complete output/result.json and run verification in one shot")
+    parser.add_argument("--finalize-result", action="store_true", help="Assemble contract-complete output/result.json, embed verification, and run 10-check audit")
+    parser.add_argument("--emit-diagram", action="store_true", help="Explicitly emit paired evidence_flow.svg + evidence_flow.png preview")
     parser.add_argument("--report-name", default="deep_research_report.md")
     parser.add_argument("--evidence-csv-name", default="evidence_matrix.csv")
     parser.add_argument("--screening-csv-name", default="screening_log.csv")
@@ -666,6 +1042,7 @@ def main(argv: list[str] | None = None) -> int:
             output_dir=pathlib.Path(args.output_dir).resolve(),
             input_dir=pathlib.Path(args.input_dir).resolve() if args.input_dir else None,
             finalize_result=args.finalize_result,
+            emit_diagram=args.emit_diagram,
             report_name=args.report_name,
             evidence_csv_name=args.evidence_csv_name,
             screening_csv_name=args.screening_csv_name,

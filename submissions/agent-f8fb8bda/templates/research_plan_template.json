@@ -13,39 +13,42 @@
   "sub_questions": [
     {
       "sub_question_id": "SQ1",
-      "question": "<prerequisite scope/taxonomy sub-question>",
-      "dimension": "scope_and_definitions",
-      "evidence_requirement": "Exact definitions, inclusion criteria, and baseline metrics from input sources",
+      "question": "<prerequisite scope, taxonomy, and screening sub-question>",
+      "dimension": "screening",
+      "evidence_requirement": "Exact inclusion/exclusion criteria, duplicate identification, and baseline definitions",
       "depends_on": [],
       "wave": "wave_1_prerequisite",
-      "stopping_criterion": "All non-metadata input sources screened and mapped"
+      "queries": ["<primary domain terms and definitions>"],
+      "stopping_criterion": "100% of primary sources and bibliographic records screened and reconciled"
     },
     {
       "sub_question_id": "SQ2",
-      "question": "<primary comparative/mechanistic sub-question>",
-      "dimension": "evidence_comparison",
-      "evidence_requirement": "Source-anchored quantitative or qualitative findings with applicability conditions",
+      "question": "<comparative performance / quantitative evidence sub-question>",
+      "dimension": "performance",
+      "evidence_requirement": "Exact source-anchored quantitative metrics with units and operating conditions",
       "depends_on": ["SQ1"],
       "wave": "wave_2_parallel",
-      "stopping_criterion": "Every included source extracted with verbatim anchors and locators"
+      "queries": ["<intervention comparator quantitative metric units>"],
+      "stopping_criterion": "All included studies reporting target metrics extracted with verbatim anchors"
     },
     {
       "sub_question_id": "SQ3",
-      "question": "<conflicts, limitations, and bounded gaps sub-question>",
-      "dimension": "conflicts_and_gaps",
-      "evidence_requirement": "Explicit conflict axes and gap origins grounded in screening/evidence IDs",
+      "question": "<inter-source conflicts, limitations, and bounded research gaps sub-question>",
+      "dimension": "conflict",
+      "evidence_requirement": "Dual-sided conflict attribution by condition/method axis and origin-tagged gaps",
       "depends_on": ["SQ2"],
       "wave": "wave_3_synthesis",
-      "stopping_criterion": "All inter-source conflicts attributed and gaps tagged by gap_origin"
+      "queries": ["<limitation conflict failure mode prospective protocol>"],
+      "stopping_criterion": "All empirical conflicts attributed by regime and gaps anchored to evidence/query IDs"
     }
   ],
   "screening_protocol": {
     "inclusion_criteria": [
       "IC1: Directly addresses the primary research question or a defined sub-question",
-      "IC2: Provides verifiable empirical data, method details, or explicit constraints"
+      "IC2: Provides verifiable empirical data, method details, or explicit protocol constraints"
     ],
     "exclusion_criteria": [
-      "EC1: Duplicate of another included record (exact hash, DOI, or title)",
+      "EC1: Duplicate of another included record (exact SHA-256 hash, DOI, or normalized title)",
       "EC2: Outside declared domain, population, timeframe, or protocol constraints"
     ],
     "deduplication_rule": "SHA-256 hash -> DOI -> normalized title"
