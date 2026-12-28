@@ -1,51 +1,52 @@
-# SUBMISSION — 深度研究与文献证据综合 Skill (`agent-f8fb8bda`, v3.0)
+# SUBMISSION — 深度研究与文献证据综合 Skill (`agent-f8fb8bda`, v4.0)
 
 ## 好任务
 
-科研人员在开展系统文献综述、筛选去重、技术趋势分析或选题/方案评估时，面临的是跨越多个异构文献与题录文件的多步查证链路：需要将复杂研究问题拆解为有依赖关系的子问题、对全部来源与题录执行可对账的透明纳排与去重、抽取可比较字段并保留精确的页/行/逐字锚点、按条件/方法/指标轴归因相互冲突的研究结论，并基于真实语料缺口提出有边界的研究空白与前瞻方案。
+科研人员在开展系统文献综述、筛选去重、技术趋势分析或选题/方案评估时，面临的是跨越多个异构文献与题录文件的多步查证链路：需要将复杂研究问题拆解为有依赖关系的子问题、对全部来源与题录执行可对账的透明纳排与去重、抽取可比较字段并保留精确的页/行/逐字锚点、按条件/方法/指标轴归因相互冲突的研究结论、明确区分「材料事实 / 合理推断 / 无法确定的部分」，并基于真实语料缺口提出有边界的研究空白与前瞻方案。
 
-现有基础 Agent 在该链路中普遍存在六类高发问题：
-1. **问题拆解停在表层**：仅改写关键词，缺少前置/并行/综合波次与无环依赖（DAG）；
-2. **检索与读文低效重复**：逐个读文件消耗大量轮次与 Token，面对多页 PDF 大语料时易撑爆上下文，多个子问题重复检索同一批段落；
-3. **异构格式与故障恢复脆弱**：缺少 PDF 表格/扫描件 OCR 回退或 `.docx`/`.xlsx`/`.ris` 解析，工具调用不留参数与返回账本，失败后不可定位恢复；
-4. **证据表与正文脱节、数值漂移**：结论句缺少逐字原文锚点，存在双向引用断裂、数值抄写偏差或 PDF 页码越界；
-5. **冲突与空白流于套话**：遇到分歧单边站队或笼统写“尚存争议”，研究空白脱离语料证据，甚至把前瞻方案误写为已完成实验或“全球首创”；
-6. **契约与状态失配**：遗漏 Harbor 必需基础字段（`status`/`sources`/`uncertainty`/`change_records`）或自定义 `output_contract` 字段，或被过度严苛校验误降级为 `partial`。
+针对此前线上基线（Attempt `185715`，`65.0` 分）的深度复盘与复现，我们集中解决了 6 项直接影响得分的核心问题：
+1. **异构 `output_contract` 数据毁灭与空壳假阳性**：当 `case.json["output_contract"]` 使用自然语言描述字符串或非预设自定义键时，旧版渲染器可能误用摘要覆盖结构化列表/字典，且校验器把空 `{}`/`[]` 误判为 `100% PASS`；
+2. **双栏学术 PDF 跨栏拼接**：`pdftotext -layout` 会把双栏论文左右栏拼在同一行，破坏逐字锚点连续性与实验条件边界；
+3. **过早 `tiered` 截断导致效率倒挂**：`45 KB` 阈值过低，叠加 6 行切片与尾部截断，导致 9 篇多页文献案例在真机上反超白板 Agent 的步数与 Token；
+4. **检索规划链条与深度分析缺位**：`full` 模式跳过了检索式落盘执行，报告正文缺少逐子问题深度综合与显式三态认识论区分；
+5. **非常规题录表识别脆弱**：如 `literature_catalog.csv` + `file_path` 列会被误判为主源文件 `S01` 并导致编号顺延；
+6. **GitHub 分支名兼容性**：含斜杠分支名在朴素正则 API 核验路径下可能返回 `404`，改为单段无斜杠公开分支 `s2-deep-research`。
 
-本课题明确聚焦**问题拆解、检索规划、多步工具编排与带边界证据综合**（不越界承担单篇全文翻译、语言润色或完整同行评议方法学打分），将其沉淀为可复跑、强回链、防退化的 Harbor Skill。
+本课题明确聚焦**问题拆解、检索规划、多步工具编排与带边界证据综合**（不承担单篇翻译、语言润色或完整同行评议打分）。
 
 ---
 
 ## 好作品
 
-本提交包共 12 个纯 UTF-8 LF 文本文件（约 215 KB），以 [SKILL.md](SKILL.md) 为统一入口，配套 4 个**零强制第三方依赖（Python 3.10+ 纯标准库核心 + 自动探测 Harbor 预装工具增强）**的脚本、方法与恢复手册、可复用 JSON 模板及最小示例：
+本提交包共 12 个纯 UTF-8 LF 文本文件（约 250 KB），以 [SKILL.md](SKILL.md) 为统一入口，配套 4 个**零强制第三方依赖（Python 3.10+ 纯标准库核心 + 自动探测 Harbor 预装工具增强）**的脚本、方法手册、模板及最小示例：
 
-1. **Stage 1 · 多格式单次索引与分级摘要**（[scripts/corpus_indexer.py](scripts/corpus_indexer.py)）：
-   - 一次遍历 `/input/`，区分元数据（`case.json`/`task.md`）、题录索引表（`.csv`/`.tsv`/`.ris`/`.nbib`/`.enw`/`.bib`/`.json`）与正文主源文件（保留自然 `S01..Sn` 编号），自动检测 SHA-256 / DOI / 标题重复；
-   - **全格式覆盖**：PDF 自动级联 `pdftotext -layout` → `pdfplumber` 表格抽取 → `pymupdf`/`fitz` → `pypdf` → `pdftoppm+tesseract` 扫描件 OCR 回退（输出精确 `--- PAGE P ---` 标记与真实总页数）；纯标准库 XML 原生解析 `.docx`（含表）、`.xlsx`（含多 Sheet）与 `.pptx`；
-   - **自适应双模式摘要**：小语料（≤45 KB）直出全量行号摘要 `work/corpus_digest.txt`（保持 ≤8–10 步快路径）；大语料自动切换 `digest_mode="tiered"`（输出目录/首页摘要/表头索引），防止多页 PDF 撑爆上下文；
-   - **状态分离**：独立记录 `ingestion_status`（即 `parse_status`: `ok / partial / failed`），绝不捏造不可读扫描 PDF 内容。
-2. **Stage 2 · 纯标准库 BM25 定向检索与跨子问题去重**（[scripts/corpus_query.py](scripts/corpus_query.py)）：
-   - 当 `digest_mode="tiered"` 时按 DAG 拓扑波次批量检索，支持中英文双语分词、正则与数值指标过滤；
-   - 自动去重跨子问题已命中的段落，计算 top-K 边际信息增益（`marginal_gain_ratio`）与停止建议（`stop_recommended`），单调累计写入 `work/search_log.json` 与 `work/tool_ledger.jsonl`（纯相对路径，杜绝宿主机临时路径泄漏）。
-3. **Stage 3 & 4 · 单一真值渲染、PRISMA 对账与 10 项自证校验**（[scripts/report_renderer.py](scripts/report_renderer.py) `--finalize-result` + [scripts/evidence_verifier.py](scripts/evidence_verifier.py)）：
-   - 自动同步 `claims <-> evidence_matrix` 双向引用（`link_asymmetry_count == 0`），按 `included > uncertain > excluded` 优先级保护主源状态不被重复记录覆盖；
-   - 在 `deep_research_report.md` 中内嵌同源计算的 **PRISMA 计数对账表 + Mermaid 筛选流程图 + 子问题 DAG 图 + 可复跑工具与检索审计附录**；同步输出无 BOM UTF-8 `evidence_matrix.csv` / `screening_log.csv`；
-   - **动态契约与成对图表预览**：自动同步 `case.json` 要求的自定义文件名；仅当契约要求图表或显式启用 `--emit-diagram` 时生成矢量 `.svg` 并**强制成对渲染真实 `.png` 预览**（杜绝孤立 `.svg` 扣分）；
-   - **10 项非阻塞确定性校验并内嵌 `result.json["verification"]`**：覆盖合同覆盖（`C01`）、PRISMA 计数对账（`C02`）、逐字原文锚点（`C03`）、**科学数值溯源（`C04`）**、**PDF 页码边界与对齐（`C05`）**、主张回链对称与排除源隔离（`C06`）、**子问题 DAG 无环与覆盖（`C07`）**、**反套话冲突归因（`C08`）**、空白来源与反越界声明（`C09`）、占位符/路径卫生与成对预览（`C10`）；分离 `parse_status` 与 `case_status`，软警告仅输出修复提示、永不以 `exit 2` 阻断或误降级 `partial`。
+1. **Stage 1 · 阅读顺序安全的多格式索引与契约提取**（[scripts/corpus_indexer.py](scripts/corpus_indexer.py)）：
+   - PDF 翻转优先级为 **`pymupdf`（块序阅读顺序，保障双栏学术论文句子连续可逐字回查）+ `pdfplumber` 表格** → `pdfplumber` → `pypdf` → **无 `-layout` `pdftotext`** → `pdftoppm+tesseract` OCR 回退；
+   - 纯标准库 XML 原生解析 `.docx`（含表）、`.xlsx`（多 Sheet）、`.pptx`；兼容 `.ris`/`.nbib`/`.enw`/`.bib`/`.csv`/`.tsv`/`.json`/`.jsonl`/`.html`/`.md`；
+   - 灵活识别题录索引表（支持 `file_path`/`source_file`/`pdf_path` 等列名别名及灵活文件名，隔离实验数据表避免污染去重池），同步检测 `primary_language`（`zh`/`en`）与声明的输出文件；
+   - 全文摘要阈值抬升至 **`160,000` 字符**；超大语料进入 `tiered` 模式时仍保留大纲、前 40 行、**全部 `[TABLE ...]` 表块**与末尾 25 行。
+2. **Stage 2 · 完整表块与非隐藏跨子问题检索引擎**（[scripts/corpus_query.py](scripts/corpus_query.py)）：
+   - 纯标准库中英文双语 BM25 + 正则 + 数值检索；表格块整体保留不劈断表头，按查询公平分配预算防尾部截断；
+   - 批次结果归档至 `work/query_hits_batch_NN.txt` 防覆写；共享表格**不再对后续子问题隐藏**，改为标注 `[previously_seen_in: SQx]` 并如实统计 `new` / `revisited` / `marginal_gain_ratio` / `stop_recommended`。
+3. **Stage 3 & 4 · 契约无损组装、语种自适应报告与 12 项非阻塞核验**（[scripts/report_renderer.py](scripts/report_renderer.py) `--finalize-result` + [scripts/evidence_verifier.py](scripts/evidence_verifier.py)）：
+   - **自动审计回放**：`full` 模式下若尚无 `work/search_log.json`，自动按 `sub_questions[].queries` 确定性回放并落盘 `work/research_plan.json`、`work/search_log.json` 与 `result.json["search_execution_summary"]`（零额外 LLM 交互步数）；
+   - **契约无损透传**：绝不因 `output_contract` 值为描述字符串而用摘要覆盖结构化列表/字典；支持按契约生成 `.md`/`.csv`/`.tsv`/`.json` 及成对 `.svg`+`.png` 预览；
+   - **语种自适应深度报告**：自动匹配中/英文标题，输出**逐子问题深度综合解答**、**显式三态认识论区分（材料事实 / 合理推断 / 无法确定的部分）**、PRISMA 计数对账与 Mermaid DAG/流程图、冲突归因、扩展自定义章节与可复跑账本；
+   - **12 项非阻塞确定性校验（`C01`–`C12`）**：在既有 10 项基础上升级 **`C01` 反空壳/反复述描述字符串检测**，新增 **`C11` 检索计划可复跑性**与 **`C12` 三态认识论区分**；全部软警告均保持 `exit 0` 非阻断，分离 `parse_status` 与 `case_status`。
 
-适用条件：Python 3.10+ 标准库即可零依赖运行（Harbor 容器预装 `pdftotext`/`pdfplumber`/`pymupdf`/`tesseract`/`matplotlib` 时自动增强）；无需外网或 API Key；自动适配 `/input` 与 `./input` 路径。
+适用条件：Python 3.10+ 标准库即可零依赖运行（Harbor 容器预装 `pymupdf`/`pdfplumber`/`pdftotext`/`tesseract`/`matplotlib` 时自动增强）；无需外网或 API Key。
 
 ---
 
 ## 好效果
 
-我们在本地基于真实多格式自备隔离测试集（均不进入提交包，不代表官方测试集成绩），完成了**双环境对抗单测**（满血 `.dsh/.venv + poppler` 与裸系统标准库双环境 7/7 全绿，含强制阻断所有第三方库回归测试）、**静态预检**（`preflight_check.py`: 12 文件，0 blocker / 0 warning / 0 CRLF）以及本机独立 DeepSeek Harness（`dsh`）**真机 A/B 对照与零上下文独立裁判盲评**：
+我们在本地基于隔离自备对抗测试集（不进入提交包，不代表官方测试集成绩）完成了 **双环境全量单测与对抗回归**（满血 `.dsh/.venv + poppler`：`test_deep_research_skill.py` **7/7 OK**、`test_deep_research_adversarial.py` **6/6 OK**；裸系统标准库：**7/7 OK** + **5/5 OK**，1 项因无 `pymupdf` 自动跳过）、**静态预检**（`preflight_check.py`: 12 文件，0 blocker / 0 warning / 0 CRLF）以及两场独立 DeepSeek Harness（`dsh`）**真机 A/B 对照与全新零上下文独立裁判盲评**：
 
-| 真机测试场景 | 对照组 | 耗时 / 步数 / Token | 确定性核验与契约覆盖 | 零上下文独立盲评（5 分制） |
-|---|---|---|---|---|
-| **Trial A · 标准 9 源 / 10 记录固态电解质语料** | `v2.1` 基线 vs **`v3.0`** | `111.39 s` / 8 步 / 236k vs **`92.28 s`** / 11 步 / 379k（墙钟提速 **17%**） | `v3.0`：**10/10 校验全过、0 warning**，28/28 精确锚点；`C04` 实战拦截 1 处未在原文出现的约束数值混入并单步自修复；`v2.1` 漏出排除源与未校数值 | **`v3.0` `4.35` vs `v2.1` `3.40`**（**+0.95 胜出**，0 退化标记） |
-| **Trial B · 多页含表 PDF + DOCX + XLSX + RIS 分级大语料（>45 KB）** | `Bare Agent` vs **`v3.0`** | `192.91 s` / 14 步 / 610k vs **`139.62 s`** / 16 步 / 613k（提速 **27.6%**，工具调用 `-12.5%`） | `v3.0`：自动触发 `tiered` 模式 + `corpus_query.py` 检索去重，**43/43 精确锚点、0 数值失配、0 PDF 页码越界、10/10 全过**；`Bare` 缺失 4/5 Harbor 必需顶层键且无逐字锚点 | **`v3.0` `4.45` vs `Bare` `3.20`**（**+1.25 胜出**，0 退化标记；Bare 触发 `CONTRACT_MISSING_KEY`） |
-| **Trial C · 扫描不可读 PDF + 动态成对图表契约（`prisma_flow.svg`）** | **`v3.0` 故障注入** | **`52.88 s` / 7 步 / 142k** | 如实识别无文字层扫描件（零捏造，`parse_status=partial`），自动产出全部 8 个文件含 `synthesis_report.md`、`evidence_table.csv` 与成对 `prisma_flow.svg`+`prisma_flow.png`，**10/10 全过** | 故障降级与动态契约 100% 达标 |
+| 真机对照试验 | 测试夹具 | 对照组 vs **`v4.0`** | 步数 / Token / 耗时 | 确定性校验与关键指标 | 零上下文独立盲评（5 分制） |
+|---|---|---|---|---|---|
+| **Trial 1 · `v4.0` vs `Bare Agent`** | `pdf_hybrid`（6 篇多页 PDF + DOCX + XLSX + RIS） | `Bare` vs **`v4.0`** | `12 步 / 430.9k / 219.0 s`（42 次工具调用）vs **`8 步 / 422.2k / 299.1 s`**（24 次工具调用，**步数 -33.3%、工具 -42.9%、Token -2.0%**） | `v4.0`：`digest_mode=full`、**38/38 精确逐字锚点、24 条结论、12/12 全过、0 警告**；`Bare` 缺失 `status`/`sources`/`uncertainty`/`change_records` | **`v4.0` `4.85` vs `Bare` `3.60`**（**+1.25 胜出**，0 退化标记；Bare 触发 `CONTRACT_MISSING_KEY`） |
+| **Trial 2 · `v4.0` vs `v3.0` 基线** | `v4_adv`（双栏学术 PDF + 异构字符串/自定义键 `output_contract` + `literature_catalog.csv` 含 `file_path`） | `v3.0` vs **`v4.0`** | `18 步 / 988.4k / 225.5 s` vs **`8 步 / 215.5k / 81.1 s`**（**步数 -55.6%、Token -78.2%、耗时 -64.0%**） | `v4.0`：5 条题录/4 篇主源精准对账、**12/12 双栏单调精确锚点、12/12 校验全过、0 警告**；`v3.0` 误判 `literature_catalog.csv` 为 `S01`（`n=6`）且双栏行号复用 | **`v4.0` `4.40` vs `v3.0` `3.80`**（**+0.60 胜出**，0 退化标记；`v3.0` 触发 `BUDGET_BLOWUP`） |
 
-针对两份独立盲评指出的 3 处细微日志/展示瑕疵（PRISMA 非重复排除明细口径、`result.json["change_records"]` 追加最终 `T-VERIFY` 记录、`corpus_query.py --reset-log` 仅清去重缓存而保留单调 `runs[]` 与 `T-QUERY-NN` 编号），已完成根因定向修复并通过双环境回归单测验证。
+公开仓库链接（无斜杠单段分支 `s2-deep-research`）见根目录 [GITHUB_URL.txt](GITHUB_URL.txt)。
+
+> 已知轻微展示瑕疵（均不影响核心数据与契约完整性，诚实披露）：Trial 2 中 `deep_research_report.md` 扩展章节（Section 8）对嵌套 JSON 对象采用了紧凑 Python 文本呈现，且 Markdown 审计表末尾未回显最终 `T-VERIFY` 行（`result.json["change_records"]` 与 `result.json["verification"]` 中均已完整记录）。

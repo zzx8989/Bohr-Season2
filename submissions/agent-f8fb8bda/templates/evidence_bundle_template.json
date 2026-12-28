@@ -2,26 +2,45 @@
   "case_id": "<replace_with_input_case_id>",
   "title": "<concise grounded synthesis title>",
   "status": "completed",
-  "scope_statement": "Synthesized strictly from the N provided primary sources / M records; neither global literature completeness nor completed unexecuted experiments are claimed.",
-  "executive_summary": "<3-5 crisp sentences separating material facts, bounded inferences, and key uncertainties>",
+  "scope_statement": "Grounded strictly in the N provided primary sources and M records; neither global literature completeness nor unexecuted experiments are claimed.",
+  "executive_summary": "<3-6 sentence bounded synthesis distinguishing material facts, inferences, and limits>",
   "sub_questions": [
     {
       "sub_question_id": "SQ1",
-      "question": "<prerequisite scope/screening question>",
+      "question": "<prerequisite scope, taxonomy, and screening sub-question>",
       "dimension": "screening",
       "depends_on": [],
       "wave": "wave_1_prerequisite",
-      "stopping_criterion": "All primary sources screened"
+      "source_scope": "all_provided_sources",
+      "queries": ["<search terms for SQ1>"],
+      "stopping_criterion": "100% of primary sources and bibliographic records screened and reconciled"
     },
     {
       "sub_question_id": "SQ2",
-      "question": "<comparative evidence synthesis question>",
+      "question": "<comparative evidence sub-question>",
       "dimension": "performance",
       "depends_on": ["SQ1"],
       "wave": "wave_2_parallel",
-      "stopping_criterion": "All included quantitative evidence extracted"
+      "source_scope": "all_provided_sources",
+      "queries": ["<search terms for SQ2>"],
+      "stopping_criterion": "All comparable metrics extracted with verbatim anchors"
     }
   ],
+  "sub_question_answers": [
+    {
+      "sub_question_id": "SQ1",
+      "answer": "<concise analytical answer with inline [S01, Page 2, L42] locators>"
+    },
+    {
+      "sub_question_id": "SQ2",
+      "answer": "<comparative quantitative synthesis across sources and regimes>"
+    }
+  ],
+  "epistemic_separation": {
+    "material_facts": ["<directly observed facts with exact values and [E01]>"],
+    "bounded_inferences": ["<regime-bounded cross-source inferences>"],
+    "undetermined": ["<corpus gaps, unreadable files, or unexecuted protocols>"]
+  },
   "screening_log": [
     {
       "record_id": "R01",

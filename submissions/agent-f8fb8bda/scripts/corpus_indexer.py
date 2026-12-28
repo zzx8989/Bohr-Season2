@@ -44,10 +44,19 @@ INDEX_FILE_HINTS = {
     "index.csv", "bibliography.bib", "references.bib", "manifest.csv",
     "citations.ris", "records.ris", "records.nbib", "records.enw",
 }
+INDEX_FILE_HINT_RE = re.compile(
+    r"(?:records?|catalog|index|bibliograph|references?|citations?|search_results?|corpus_index|manifest|screening_list)",
+    re.I,
+)
+FILE_PATH_ALIASES = (
+    "file", "path", "file_path", "rel_path", "source_file",
+    "source_path", "pdf_path", "filename", "doc_path", "document",
+)
 
-DEFAULT_DIGEST_MAX_CHARS = 45000
+DEFAULT_DIGEST_MAX_CHARS = 160000
 MAX_OCR_PAGES = 30
 MAX_TABLE_PAGES = 40
+MAX_TIERED_TABLE_LINES = 180
 
 
 class _HTMLTextExtractor(HTMLParser):
@@ -263,35 +272,8 @@ def extract_pdf_text(
             blocks.append(chunk)
         return "\n\n".join(blocks).strip()
 
-    # 1. pdftotext -layout (preserves multi-column layout and form-feed page breaks)
-    pdftotext = shutil.which("pdftotext")
-    if pdftotext:
-        try:
-            proc = subprocess.run(
-                [pdftotext, "-layout", str(pdf_path), "-"],
-                capture_output=True,
-                timeout=60,
-                check=False,
-            )
-            if proc.returncode == 0:
-                raw_out = proc.stdout.decode("utf-8", errors="replace")
-                raw_pages = raw_out.split("\x0c")
-                if len(raw_pages) > 1 and not raw_pages[-1].strip():
-                    raw_pages = raw_pages[:-1]
-                if _alnum_count(raw_out) >= 30:
-                    tables_by_page, table_count, plumber_pages = _extract_pdf_tables_by_page(pdf_path)
-                    final_pages = page_count or plumber_pages or len(raw_pages)
-                    method = "pdftotext+pdfplumber_tables" if table_count > 0 else "pdftotext"
-                    return _assemble_pages(raw_pages, tables_by_page), method, notes, final_pages, table_count
-                notes.append("pdftotext returned near-empty text (possibly scanned PDF)")
-                if page_count is None and raw_pages:
-                    page_count = len(raw_pages)
-            else:
-                notes.append(f"pdftotext failed with code {proc.returncode}")
-        except Exception as exc:
-            notes.append(f"pdftotext exception: {exc}")
-
-    # 2. pymupdf -> fitz (legacy PyMuPDF) -> pdfplumber -> pypdf -> PyPDF2
+    # 1. pymupdf -> fitz (block-ordered reading order keeps 2-column academic PDFs contiguous)
+    #    followed by pdfplumber -> pypdf -> PyPDF2, with pdftotext (no -layout) as clean fallback.
     for mod_name in ("pymupdf", "fitz", "pdfplumber", "pypdf", "PyPDF2"):
         try:
             mod = __import__(mod_name)
@@ -305,7 +287,8 @@ def extract_pdf_text(
                 doc = mod.open(str(pdf_path))
                 page_count = len(doc)
                 for p_idx, page in enumerate(doc, start=1):
-                    page_texts.append(page.get_text("text") or "")
+                    # sort=False follows PDF content-stream / natural column block order
+                    page_texts.append(page.get_text("text", sort=False) or "")
                 doc.close()
                 if _alnum_count("\n".join(page_texts)) >= 30:
                     tables_by_page, table_count, _ = _extract_pdf_tables_by_page(pdf_path)
@@ -337,6 +320,34 @@ def extract_pdf_text(
                 notes.append(f"{mod_name} extracted near-empty text (possibly scanned PDF)")
         except Exception as exc:
             notes.append(f"{mod_name} exception: {exc}")
+
+    # 2. pdftotext WITHOUT -layout (avoids splicing left & right columns on the same line)
+    pdftotext = shutil.which("pdftotext")
+    if pdftotext:
+        try:
+            proc = subprocess.run(
+                [pdftotext, str(pdf_path), "-"],
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+            if proc.returncode == 0:
+                raw_out = proc.stdout.decode("utf-8", errors="replace")
+                raw_pages = raw_out.split("\x0c")
+                if len(raw_pages) > 1 and not raw_pages[-1].strip():
+                    raw_pages = raw_pages[:-1]
+                if _alnum_count(raw_out) >= 30:
+                    tables_by_page, table_count, plumber_pages = _extract_pdf_tables_by_page(pdf_path)
+                    final_pages = page_count or plumber_pages or len(raw_pages)
+                    method = "pdftotext+pdfplumber_tables" if table_count > 0 else "pdftotext"
+                    return _assemble_pages(raw_pages, tables_by_page), method, notes, final_pages, table_count
+                notes.append("pdftotext returned near-empty text (possibly scanned PDF)")
+                if page_count is None and raw_pages:
+                    page_count = len(raw_pages)
+            else:
+                notes.append(f"pdftotext failed with code {proc.returncode}")
+        except Exception as exc:
+            notes.append(f"pdftotext exception: {exc}")
 
     # 3. Automatic OCR fallback (pdftoppm + tesseract) for scanned PDFs
     ocr_text, ocr_pages = _try_ocr_pdf(pdf_path, work_dir, safe_stem, notes, ocr_events)
@@ -486,11 +497,12 @@ def extract_xlsx_text(path: pathlib.Path) -> tuple[str, str, list[str], int, lis
                         blocks.append(md_tbl)
                     # Check if sheet looks like a bibliographic record table
                     headers = [h.strip().lower() for h in rows[0]]
-                    if any(h in {"record_id", "source_id", "title", "doi"} for h in headers):
+                    if any(h in {"record_id", "source_id", "title", "doi", "pmid"} for h in headers):
                         for r_idx, r_vals in enumerate(rows[1:501], start=1):
                             rmap = {headers[i]: (r_vals[i] if i < len(r_vals) else "") for i in range(len(headers)) if headers[i]}
                             title = rmap.get("title") or rmap.get("paper") or rmap.get("name") or ""
-                            if title or rmap.get("doi") or rmap.get("source_id") or rmap.get("record_id"):
+                            fval = next((rmap.get(a, "") for a in FILE_PATH_ALIASES if rmap.get(a)), "")
+                            if title or rmap.get("doi") or rmap.get("pmid") or rmap.get("source_id") or rmap.get("record_id"):
                                 records.append({
                                     "record_index": r_idx,
                                     "record_id": rmap.get("record_id") or rmap.get("id") or f"ROW-{r_idx:02d}",
@@ -498,7 +510,7 @@ def extract_xlsx_text(path: pathlib.Path) -> tuple[str, str, list[str], int, lis
                                     "title": title[:200],
                                     "doi": rmap.get("doi", ""),
                                     "year": rmap.get("year", ""),
-                                    "file": rmap.get("file") or rmap.get("path") or "",
+                                    "file": fval,
                                 })
             return "\n\n".join(blocks).strip(), "xlsx_xml", notes, table_count, records
     except Exception as exc:
@@ -623,6 +635,27 @@ def _extract_enw_records(raw_text: str) -> list[dict[str, Any]]:
     return records
 
 
+def _pick_file_alias(mapping: dict[str, Any]) -> str:
+    lower_lookup = {str(k).strip().lower(): v for k, v in mapping.items()}
+    for alias in FILE_PATH_ALIASES:
+        val = lower_lookup.get(alias)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def _has_bib_fields(records: list[dict[str, Any]]) -> bool:
+    if not records:
+        return False
+    hits = 0
+    for r in records[:10]:
+        has_title = bool((r.get("title") or "").strip())
+        has_id = bool((r.get("doi") or "").strip()) or bool(re.match(r"^(?:R|REC|PMID|RIS|BIB|NBIB|ENW)[-_]?\d+", str(r.get("record_id") or ""), re.I))
+        if has_title and has_id:
+            hits += 1
+    return hits >= 1
+
+
 def extract_structured_records(path: pathlib.Path, raw_text: str) -> list[dict[str, Any]]:
     """Extract bibliographic/tabular record summaries from JSON/JSONL/CSV/TSV/BibTeX/RIS/NBIB/ENW files."""
     ext = path.suffix.lower()
@@ -636,7 +669,7 @@ def extract_structured_records(path: pathlib.Path, raw_text: str) -> list[dict[s
         if isinstance(obj, list):
             candidates = obj
         elif isinstance(obj, dict):
-            for key in ("records", "sources", "papers", "documents", "studies", "items", "literature"):
+            for key in ("records", "sources", "papers", "documents", "studies", "items", "literature", "catalog"):
                 if isinstance(obj.get(key), list):
                     candidates = obj[key]
                     break
@@ -644,12 +677,12 @@ def extract_structured_records(path: pathlib.Path, raw_text: str) -> list[dict[s
             if isinstance(rec, dict):
                 records.append({
                     "record_index": idx,
-                    "record_id": str(rec.get("id") or rec.get("record_id") or f"R{idx:02d}"),
+                    "record_id": str(rec.get("id") or rec.get("record_id") or rec.get("pmid") or f"R{idx:02d}"),
                     "source_id": str(rec.get("source_id") or ""),
                     "title": str(rec.get("title") or rec.get("name") or "")[:200],
                     "doi": str(rec.get("doi") or ""),
                     "year": rec.get("year"),
-                    "file": str(rec.get("file") or rec.get("path") or ""),
+                    "file": _pick_file_alias(rec),
                 })
     elif ext == ".jsonl":
         for idx, line in enumerate(raw_text.splitlines(), start=1):
@@ -663,12 +696,12 @@ def extract_structured_records(path: pathlib.Path, raw_text: str) -> list[dict[s
             if isinstance(rec, dict):
                 records.append({
                     "record_index": idx,
-                    "record_id": str(rec.get("id") or rec.get("record_id") or f"R{idx:02d}"),
+                    "record_id": str(rec.get("id") or rec.get("record_id") or rec.get("pmid") or f"R{idx:02d}"),
                     "source_id": str(rec.get("source_id") or ""),
                     "title": str(rec.get("title") or rec.get("name") or "")[:200],
                     "doi": str(rec.get("doi") or ""),
                     "year": rec.get("year"),
-                    "file": str(rec.get("file") or rec.get("path") or ""),
+                    "file": _pick_file_alias(rec),
                 })
     elif ext in {".csv", ".tsv"}:
         delim = "\t" if ext == ".tsv" else ","
@@ -678,9 +711,9 @@ def extract_structured_records(path: pathlib.Path, raw_text: str) -> list[dict[s
                 if idx > 500:
                     break
                 lower_map = {str(k).strip().lower(): (v or "").strip() for k, v in row.items() if k}
-                rid = lower_map.get("record_id") or lower_map.get("id") or f"ROW-{idx:02d}"
+                rid = lower_map.get("record_id") or lower_map.get("id") or lower_map.get("pmid") or f"ROW-{idx:02d}"
                 title = lower_map.get("title") or lower_map.get("paper") or lower_map.get("name") or ""
-                if title or lower_map.get("doi") or lower_map.get("source_id") or lower_map.get("record_id"):
+                if title or lower_map.get("doi") or lower_map.get("pmid") or lower_map.get("source_id") or lower_map.get("record_id"):
                     records.append({
                         "record_index": idx,
                         "record_id": rid,
@@ -688,7 +721,7 @@ def extract_structured_records(path: pathlib.Path, raw_text: str) -> list[dict[s
                         "title": title[:200],
                         "doi": lower_map.get("doi", ""),
                         "year": lower_map.get("year", ""),
-                        "file": lower_map.get("file") or lower_map.get("path") or "",
+                        "file": _pick_file_alias(lower_map),
                     })
         except Exception:
             return []
@@ -717,14 +750,69 @@ def extract_structured_records(path: pathlib.Path, raw_text: str) -> list[dict[s
     return records
 
 
+def _detect_primary_language(text: str) -> str:
+    cjk_count = len(re.findall(r"[\u4e00-\u9fff]", text or ""))
+    latin_count = len(re.findall(r"[A-Za-z]", text or ""))
+    total = cjk_count + latin_count
+    if total == 0:
+        return "en"
+    return "zh" if (cjk_count / total) >= 0.25 else "en"
+
+
+def _extract_tiered_table_blocks(numbered_text: str, max_lines: int = MAX_TIERED_TABLE_LINES) -> list[str]:
+    """Preserve complete [TABLE ...], [DOCX TABLE ...], and [SHEET: ...] blocks inside tiered digests."""
+    lines = numbered_text.splitlines()
+    captured: list[str] = []
+    in_table = False
+    for ln in lines:
+        body = re.sub(r"^L\d+:\s?", "", ln).strip()
+        if re.match(r"^\[(?:TABLE|DOCX TABLE|SHEET:)", body):
+            in_table = True
+            captured.append(ln)
+        elif in_table:
+            if body.startswith("|") or (not body and captured and captured[-1].strip()):
+                if not body:
+                    in_table = False
+                    captured.append("")
+                else:
+                    captured.append(ln)
+            else:
+                in_table = False
+        if len(captured) >= max_lines:
+            captured.append(f"... [table preview capped at {max_lines} lines; use corpus_query.py for more] ...")
+            break
+    while captured and not captured[-1].strip():
+        captured.pop()
+    return captured
+
+
 def extract_contract_spec(input_dir: pathlib.Path) -> dict[str, Any]:
-    """Parse case.json and summarize case_id, research prompt, output_contract, and expected files."""
+    """Parse case.json and task.md to summarize case_id, language, output_contract, and expected output files."""
     case_path = input_dir / "case.json"
+    task_path = input_dir / "task.md"
+    task_text = ""
+    if task_path.exists():
+        try:
+            task_text = task_path.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            task_text = ""
+
+    # Gather existing input filenames so input files are never confused with expected output deliverables
+    existing_input_rels: set[str] = set()
+    existing_input_names: set[str] = set()
+    if input_dir.exists():
+        for p in input_dir.rglob("*"):
+            if p.is_file():
+                rel = str(p.relative_to(input_dir)).replace("\\", "/")
+                existing_input_rels.add(rel.lower())
+                existing_input_names.add(p.name.lower())
+
     spec: dict[str, Any] = {
         "case_json_present": case_path.exists(),
         "case_id": None,
         "title": None,
         "research_question": None,
+        "primary_language": _detect_primary_language(task_text),
         "output_contract_keys": [],
         "output_contract_raw": None,
         "expected_output_files": [],
@@ -748,22 +836,47 @@ def extract_contract_spec(input_dir: pathlib.Path) -> dict[str, Any]:
     spec["case_id"] = data.get("case_id") or data.get("id")
     spec["title"] = data.get("title") or data.get("topic")
     spec["research_question"] = data.get("research_question") or data.get("question") or data.get("prompt")
+    lang_probe = f"{spec['title'] or ''}\n{spec['research_question'] or ''}\n{task_text[:2000]}"
+    spec["primary_language"] = _detect_primary_language(lang_probe)
+
     oc = data.get("output_contract")
     spec["output_contract_raw"] = oc
     found_files: list[str] = []
+    file_re = re.compile(r"([A-Za-z0-9_./-]+\.(?:json|md|csv|tsv|txt|html|svg|png|pdf|bibtex|bib))")
+
+    def _add_candidate(cand: str) -> None:
+        cleaned = cand.strip().lstrip("./").replace("\\", "/")
+        if cleaned.startswith("output/"):
+            cleaned = cleaned[len("output/"):]
+        if cleaned.startswith("input/") or cleaned.startswith("sources/") or cleaned.startswith("papers/"):
+            return
+        low = cleaned.lower()
+        base = pathlib.Path(cleaned).name.lower()
+        if low in existing_input_rels or base in existing_input_names:
+            return
+        if base in {"case.json", "task.md", "skill.md", "corpus_manifest.json", "contract_spec.json"}:
+            return
+        if cleaned not in found_files:
+            found_files.append(cleaned)
+
     if isinstance(oc, dict):
         spec["output_contract_keys"] = list(oc.keys())
-        serialized = json.dumps(oc, ensure_ascii=False)
-        for m in re.finditer(r"([A-Za-z0-9_./-]+\.(?:json|md|csv|tsv|txt|html|svg|png|pdf|bibtex|bib))", serialized):
-            cand = m.group(1)
-            if cand not in found_files:
-                found_files.append(cand)
+        for m in file_re.finditer(json.dumps(oc, ensure_ascii=False)):
+            _add_candidate(m.group(1))
     for extra_key in ("expected_files", "required_files", "deliverables"):
         val = data.get(extra_key)
         if isinstance(val, list):
             for item in val:
-                if isinstance(item, str) and "." in item and item not in found_files:
-                    found_files.append(item)
+                if isinstance(item, str) and "." in item:
+                    _add_candidate(item)
+    # Also scan task.md output/deliverable mentions conservatively (backticked or under /app/output/)
+    if task_text:
+        for m in re.finditer(r"(?:/app/output/|output/|`|\b)([A-Za-z0-9_-]+\.(?:json|md|csv|tsv|svg|png|pdf))(?:`|\b)", task_text):
+            raw_m = m.group(1)
+            # Only add task.md matches if explicitly prefixed with output/ or known deliverable pattern
+            if "output/" in m.group(0) or re.match(r"^(?:result|report|synthesis|evidence|screening|search_plan|prisma|sub_question)", raw_m, re.I):
+                _add_candidate(raw_m)
+
     spec["expected_output_files"] = found_files
     spec["has_diagram_requirement"] = any(pathlib.Path(f).suffix.lower() in DIAGRAM_EXTS for f in found_files)
 
@@ -823,6 +936,10 @@ def index_corpus(
 
     all_paths = sorted(p for p in input_dir.rglob("*") if p.is_file() and p.name not in SKIP_NAMES)
     all_rel_set = {str(p.relative_to(input_dir)).replace("\\", "/") for p in all_paths}
+    all_base_set = {p.name for p in all_paths}
+    base_to_rel: dict[str, str] = {}
+    for rel_p in sorted(all_rel_set):
+        base_to_rel.setdefault(pathlib.Path(rel_p).name, rel_p)
 
     decoded_items: list[dict[str, Any]] = []
     hash_seen: dict[str, str] = {}
@@ -896,14 +1013,26 @@ def index_corpus(
                 extraction_warnings.append(f"{rel}: Unsupported binary format skipped")
 
         records = extra_records if extra_records else (extract_structured_records(fpath, text) if (text and not is_meta) else [])
-        ref_hits = sum(1 for r in records if r.get("file") and r["file"].replace("\\", "/") in all_rel_set)
+        ref_hits = 0
+        for r in records:
+            rf = (r.get("file") or "").replace("\\", "/").lstrip("./").strip()
+            if not rf:
+                continue
+            if rf in all_rel_set or pathlib.Path(rf).name in all_base_set:
+                ref_hits += 1
         non_meta_total = sum(1 for r in all_rel_set if r not in {"case.json", "task.md"})
+        fname_low = fpath.name.lower()
+        name_is_index_hint = (fname_low in INDEX_FILE_HINTS) or (
+            ext in {".csv", ".tsv", ".json", ".jsonl", ".ris", ".nbib", ".enw", ".bib"}
+            and bool(INDEX_FILE_HINT_RE.search(fpath.stem))
+            and not re.match(r"^(?:S\d{1,3}|P\d{1,3})(?:[_\-.]|$)", fpath.stem, re.I)
+        )
         is_record_index = (
             not is_meta
             and non_meta_total > 1
             and (
                 ref_hits >= 2
-                or (fpath.name.lower() in INDEX_FILE_HINTS and len(records) >= 1)
+                or (name_is_index_hint and len(records) >= 1 and (fname_low in INDEX_FILE_HINTS or _has_bib_fields(records)))
                 or (ext in {".ris", ".nbib", ".enw", ".bib"} and len(records) >= 2 and non_meta_total >= 3)
             )
         )
@@ -924,15 +1053,20 @@ def index_corpus(
             "records": records,
         })
 
-    # Map file -> source_id from record index tables first
+    # Map file -> source_id from record index tables first (supporting both exact rel_path and basename)
     index_file_to_sid: dict[str, str] = {}
     for item in decoded_items:
         if item["is_record_index"]:
             for r in item["records"]:
-                rf = (r.get("file") or "").replace("\\", "/").strip()
+                rf = (r.get("file") or "").replace("\\", "/").lstrip("./").strip()
                 rsid = (r.get("source_id") or "").strip()
-                if rf and rsid and rf not in index_file_to_sid:
-                    index_file_to_sid[rf] = rsid
+                if rf and rsid:
+                    if rf not in index_file_to_sid:
+                        index_file_to_sid[rf] = rsid
+                    bn = pathlib.Path(rf).name
+                    resolved_rel = base_to_rel.get(bn)
+                    if resolved_rel and resolved_rel not in index_file_to_sid:
+                        index_file_to_sid[resolved_rel] = rsid
 
     # Pass 2: Assign stable IDs, write snapshots, compute total size for full vs tiered digest
     used_sids: set[str] = set()
@@ -982,12 +1116,13 @@ def index_corpus(
             headings = extract_headings(text, ext)
             dois, years = extract_dois_and_years(text)
 
-            for r in item["records"]:
-                r_copy = dict(r)
-                r_copy["index_file"] = rel
-                if not r_copy.get("source_id"):
-                    r_copy["source_id"] = sid
-                all_records.append(r_copy)
+            if is_idx:
+                for r in item["records"]:
+                    r_copy = dict(r)
+                    r_copy["index_file"] = rel
+                    if not r_copy.get("source_id"):
+                        r_copy["source_id"] = sid
+                    all_records.append(r_copy)
 
         entry = {
             "source_id": sid,
@@ -1055,6 +1190,7 @@ def index_corpus(
         f"# Corpus Digest — {contract_spec.get('case_id') or 'unspecified'}",
         f"- **Digest Mode**: `{digest_mode}` (total non-meta chars={total_non_meta_chars}, threshold={digest_max_chars})",
         f"- **Ingestion Status (`parse_status`)**: `{ingestion_status}` (primary sources ok={ok_primary}/{len(primary_sources)})",
+        f"- **Primary Language**: `{contract_spec.get('primary_language', 'en')}`",
         f"- **Output Contract Keys**: {json.dumps(contract_spec.get('output_contract_keys', []), ensure_ascii=False)}",
     ]
     if contract_spec.get("expected_output_files"):
@@ -1102,21 +1238,37 @@ def index_corpus(
                 if entry["years_mentioned"]:
                     digest_sections.append(f"Years: {entry['years_mentioned'][:10]}")
                 if entry["headings"]:
-                    digest_sections.append("Outline: " + " | ".join(entry["headings"][:20]))
+                    digest_sections.append("Outline: " + " | ".join(entry["headings"][:25]))
                 n_lines = numbered.splitlines()
-                digest_sections.append("\n".join(n_lines[:30]))
-                if len(n_lines) > 30:
+                head_end = min(len(n_lines), 40)
+                # Never slice mid-table at head preview boundary
+                while head_end < len(n_lines):
+                    prev_body = re.sub(r"^L\d+:\s?", "", n_lines[head_end - 1]).strip()
+                    cur_body = re.sub(r"^L\d+:\s?", "", n_lines[head_end]).strip()
+                    if (prev_body.startswith("|") or re.match(r"^\[(?:TABLE|DOCX TABLE|SHEET:)", prev_body)) and cur_body.startswith("|"):
+                        head_end += 1
+                    else:
+                        break
+                digest_sections.append("\n".join(n_lines[:head_end]))
+                table_blocks = _extract_tiered_table_blocks("\n".join(n_lines[head_end:]))
+                if table_blocks:
+                    digest_sections.append("[TIERED PRESERVED TABLES]")
+                    digest_sections.extend(table_blocks)
+                if len(n_lines) > head_end:
                     digest_sections.append(
-                        f"... [TIERED PREVIEW: {len(n_lines) - 30} more lines in work/{entry['snapshot_rel_path']}; "
+                        f"... [TIERED PREVIEW: full {len(n_lines)} lines in work/{entry['snapshot_rel_path']}; "
                         f"query with corpus_query.py] ..."
                     )
+                if len(n_lines) > head_end + 25:
+                    digest_sections.append("[TAIL / CONCLUSION PREVIEW]")
+                    digest_sections.extend(n_lines[-25:])
         digest_sections.append("")
 
     digest_path = work_dir / "corpus_digest.txt"
     digest_path.write_text("\n".join(digest_sections).rstrip() + "\n", encoding="utf-8")
 
     manifest = {
-        "schema_version": "deep-research-corpus-manifest/v3",
+        "schema_version": "deep-research-corpus-manifest/v4",
         "generated_at": started_at,
         "input_dir": "input",
         "work_dir": "work",
@@ -1137,6 +1289,7 @@ def index_corpus(
         },
         "contract_spec_summary": {
             "case_id": contract_spec.get("case_id"),
+            "primary_language": contract_spec.get("primary_language", "en"),
             "output_contract_keys": contract_spec.get("output_contract_keys", []),
             "expected_output_files": contract_spec.get("expected_output_files", []),
             "has_diagram_requirement": contract_spec.get("has_diagram_requirement", False),
@@ -1184,7 +1337,7 @@ def index_corpus(
 
 def main(argv: list[str] | None = None) -> int:
     default_in, default_work = resolve_default_dirs()
-    parser = argparse.ArgumentParser(description="Index multi-source research corpus and Harbor contract (v3).")
+    parser = argparse.ArgumentParser(description="Index multi-source research corpus and Harbor contract (v4).")
     parser.add_argument("--input-dir", default=str(default_in), help="Input directory (default auto-detected)")
     parser.add_argument("--work-dir", default=str(default_work), help="Work directory (default auto-detected)")
     parser.add_argument(

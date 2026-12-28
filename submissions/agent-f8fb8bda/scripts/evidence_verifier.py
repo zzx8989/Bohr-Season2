@@ -413,10 +413,12 @@ def verify_bundle(
     elif result_data is not None:
         bundle_data = result_data
 
-    # --- C01: Output contract coverage ---
+    # --- C01: Output contract coverage (with anti-empty-shell & anti-schema-echo detection) ---
     expected_case_id = case_data.get("case_id") or case_data.get("id")
     contract_coverage: float | None = None
     missing_contract_keys: list[str] = []
+    empty_contract_keys: list[str] = []
+    legit_empty_allowed = {"conflicts", "conflict_analysis", "conflict_matrix", "uncertain_records"}
     c01_issues: list[str] = []
     if result_data is not None:
         if expected_case_id and result_data.get("case_id") != expected_case_id:
@@ -428,13 +430,33 @@ def verify_bundle(
         if isinstance(oc, dict) and oc:
             expected_keys = list(oc.keys())
             missing_contract_keys = [k for k in expected_keys if k not in result_data or result_data[k] is None]
-            matched = len(expected_keys) - len(missing_contract_keys)
-            contract_coverage = round(matched / len(expected_keys), 4)
+            for k in expected_keys:
+                if k in missing_contract_keys:
+                    continue
+                val = result_data[k]
+                tval = oc[k]
+                is_empty_shell = False
+                if k not in legit_empty_allowed:
+                    if val == {} or val == [] or (isinstance(val, str) and not val.strip()):
+                        is_empty_shell = True
+                    elif isinstance(val, dict) and val and all(v in ({}, [], "", None) for v in val.values()):
+                        is_empty_shell = True
+                    elif isinstance(tval, str) and len(tval.strip()) >= 12 and val == tval:
+                        is_empty_shell = True
+                if is_empty_shell:
+                    empty_contract_keys.append(k)
+            matched = len(expected_keys) - len(missing_contract_keys) - len(empty_contract_keys)
+            contract_coverage = round(max(0, matched) / len(expected_keys), 4)
             if missing_contract_keys:
                 msg = f"result.json missing/null output_contract keys: {missing_contract_keys}"
                 warnings.append(msg)
                 c01_issues.append(msg)
                 repair_hints.append(f"Populate all original output_contract keys in result.json: {', '.join(missing_contract_keys)}.")
+            if empty_contract_keys:
+                msg = f"result.json has empty-shell or echoed schema description output_contract keys: {empty_contract_keys}"
+                warnings.append(msg)
+                c01_issues.append(msg)
+                repair_hints.append(f"Populate grounded non-empty content in evidence_bundle.json for: {', '.join(empty_contract_keys)}.")
         for core_key in ("status", "sources", "uncertainty"):
             if core_key not in result_data:
                 msg = f"Recommended Harbor key missing from result.json: {core_key!r}"
@@ -444,9 +466,9 @@ def verify_bundle(
         c01_issues.append("result.json not yet written")
     checks.append(_make_check(
         "C01_contract_coverage",
-        "Output contract & case_id coverage",
+        "Output contract, anti-empty-shell & case_id coverage",
         "fail" if fatal_errors else ("warn" if c01_issues else "pass"),
-        f"coverage={contract_coverage}, missing={missing_contract_keys}" if not c01_issues else "; ".join(c01_issues[:3]),
+        f"coverage={contract_coverage}, missing={missing_contract_keys}, empty={empty_contract_keys}" if not c01_issues else "; ".join(c01_issues[:3]),
     ))
 
     # --- C02: Screening coverage & PRISMA count reconciliation ---
@@ -834,6 +856,66 @@ def verify_bundle(
         f"files={len(output_files)}, placeholders={len(placeholder_hits)}, leaks={len(temp_path_hits)}, unpaired_svgs={len(unpaired_svgs)}, missing_expected={len(missing_expected_files)}",
     ))
 
+    # --- C11: Search plan reproducibility ---
+    search_runs_count = 0
+    if slog_path.exists():
+        try:
+            slog_obj = json.loads(slog_path.read_text(encoding="utf-8"))
+            if isinstance(slog_obj, dict) and isinstance(slog_obj.get("runs"), list):
+                search_runs_count = len(slog_obj["runs"])
+        except Exception:
+            search_runs_count = 0
+    sqs_with_queries = sum(
+        1 for sq in sub_qs if isinstance(sq, dict) and bool(_as_list(sq.get("queries")) or sq.get("question"))
+    )
+    sqs_with_stop = sum(1 for sq in sub_qs if isinstance(sq, dict) and bool(str(sq.get("stopping_criterion") or "").strip()))
+    c11_issues: list[str] = []
+    if sqs_with_queries == 0:
+        c11_issues.append("No sub_questions include executable queries or questions")
+    if sqs_with_stop == 0:
+        c11_issues.append("No sub_questions include stopping_criterion")
+    if search_runs_count == 0:
+        c11_issues.append("work/search_log.json missing or contains 0 query runs")
+    if c11_issues:
+        warnings.append(f"Search plan reproducibility gap: {'; '.join(c11_issues)}")
+        repair_hints.append("Include queries & stopping_criterion on sub_questions and run report_renderer.py --finalize-result to emit reproducible search_log.json.")
+    checks.append(_make_check(
+        "C11_search_plan_reproducibility",
+        "Reproducible search queries, stopping criteria & search_log.json",
+        "warn" if c11_issues else "pass",
+        f"sqs_with_queries={sqs_with_queries}/{len(sub_qs)}, sqs_with_stop={sqs_with_stop}/{len(sub_qs)}, search_runs={search_runs_count}",
+    ))
+
+    # --- C12: Epistemic separation (material facts / bounded inferences / undetermined) ---
+    ep_obj = (result_data or {}).get("epistemic_separation") if isinstance((result_data or {}).get("epistemic_separation"), dict) else (
+        bundle_data.get("epistemic_separation") if isinstance(bundle_data.get("epistemic_separation"), dict) else {}
+    )
+    has_facts = bool(_as_list(ep_obj.get("material_facts") or ep_obj.get("facts"))) or any(
+        "fact" in str(cl.get("claim_type") or "").lower() for cl in claims
+    )
+    has_inf = bool(_as_list(ep_obj.get("bounded_inferences") or ep_obj.get("inferences"))) or any(
+        "inference" in str(cl.get("claim_type") or "").lower() for cl in claims
+    )
+    has_undet = bool(_as_list(ep_obj.get("undetermined") or ep_obj.get("uncertain"))) or bool(
+        _as_list(bundle_data.get("uncertainty"))
+    ) or bool(gaps)
+    c12_missing = [
+        name for name, ok in (
+            ("material_facts", has_facts),
+            ("bounded_inferences", has_inf),
+            ("undetermined_or_uncertainty", has_undet),
+        ) if not ok
+    ]
+    if c12_missing:
+        warnings.append(f"Epistemic separation missing category(ies): {c12_missing}")
+        repair_hints.append("Add epistemic_separation ({material_facts, bounded_inferences, undetermined}) or typed claims + uncertainty.")
+    checks.append(_make_check(
+        "C12_epistemic_separation",
+        "Explicit separation of material facts, bounded inferences & undetermined items",
+        "warn" if c12_missing else "pass",
+        f"facts={has_facts}, inferences={has_inf}, undetermined={has_undet}",
+    ))
+
     # Separate parse_status vs case_status cleanly
     if fatal_errors:
         case_status = "failed"
@@ -848,7 +930,7 @@ def verify_bundle(
 
     checks_passed = sum(1 for c in checks if c["status"] == "pass")
     report = {
-        "schema_version": "deep-research-verification-report/v3",
+        "schema_version": "deep-research-verification-report/v4",
         "verified_at": datetime.now(timezone.utc).isoformat(),
         "ok": len(fatal_errors) == 0,
         "parse_status": parse_status,
@@ -865,6 +947,9 @@ def verify_bundle(
             "output_files": output_files,
             "contract_coverage": contract_coverage,
             "missing_contract_keys": missing_contract_keys,
+            "empty_contract_keys": empty_contract_keys,
+            "search_runs_count": search_runs_count,
+            "epistemic_missing": c12_missing,
             "evidence_count": len(evidence_entries),
             "quote_verification": quote_stats,
             "numeric_mismatches_count": len(numeric_mismatches),
@@ -919,7 +1004,7 @@ def verify_bundle(
 
 def main(argv: list[str] | None = None) -> int:
     default_in, default_work, default_out = resolve_default_dirs()
-    parser = argparse.ArgumentParser(description="Non-blocking 10-check grounding, provenance, and contract verifier.")
+    parser = argparse.ArgumentParser(description="Non-blocking 12-check grounding, provenance, and contract verifier.")
     parser.add_argument("--input-dir", default=str(default_in))
     parser.add_argument("--work-dir", default=str(default_work))
     parser.add_argument("--output-dir", default=str(default_out))
