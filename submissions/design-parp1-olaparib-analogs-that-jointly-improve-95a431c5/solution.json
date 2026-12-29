@@ -1,0 +1,15 @@
+{
+  "target": "PARP1",
+  "molecules": [
+    "O=C1CC2(CCN(C(=O)c3cccc(Cc4c[nH]c(=O)c5c4CCCC5)c3)CC2)ON1",
+    "O=C1CC2(CCN(C(=O)c3cccc(Cc4c[nH]c(=O)c5c4CCCC5)c3)CC2)CN1",
+    "O=C(c1cccc(Cc2c[nH]c(=O)c3c2CCCC3)c1)N1CCC2(CC[NH2+]CC2)CC1",
+    "O=C1NC2(CCN(C(=O)c3cccc(Cc4c[nH]c(=O)c5c4CCCC5)c3)CC2)CO1",
+    "O=C1NCC2(CCN(C(=O)c3cccc(Cc4c[nH]c(=O)c5c4CCCC5)c3)CC2)O1",
+    "O=C1CCC2(CCN(C(=O)c3cccc(Cc4n[nH]c(=O)c5c4CCCC5)c3)CC2)N1",
+    "O=C1NCC2(CCN(C(=O)c3cccc(C[C@H]4CNC(=O)c5ccccc54)c3)CC2)O1",
+    "Cc1ccc(Cc2c[nH]c(=O)c3c2CCCC3)cc1C(=O)N1CC[C@H]2CNC(=O)[C@H]2C1",
+    "O=C1NCCC2(CCN(C(=O)c3cccc(Cc4c[nH]c(=O)c5c4CCC5)c3)CC2)O1",
+    "O=C1CCC2(CCN(C(=O)c3cccc(Cc4c[nH]c(=O)c5c4CCC5)c3)CC2)ON1"
+  ]
+}
