@@ -1,0 +1,63 @@
+{
+  "orbitals": {
+    "Li": "basis/Li.orb",
+    "H": "basis/H.orb"
+  },
+  "method": "Constructed a single universal flat-top Gaussian-enveloped diffuse numerical atomic orbital (NAO) basis (v2_c30_flat6_7s3p: 30 orbitals total, 15.0 mean per element, cost = 1.00 relative to csw_pvqz) on top of the published csw_pvqz core/valence orbitals using ABACUS v3.10.1 (f71921fe8) and SG15 ONCV PBE pseudopotentials. For H (rcut = 20.0 a.u., Mesh = 2001, dr = 0.01, ecut = 100 Ry, 7s3p = 16 orbitals), the inner three csw_pvqz s orbitals (N=0..2) and inner two p orbitals (N=0,1) were preserved and augmented with four smooth flat-top Gaussian-enveloped diffuse s functions (alpha = 0.035, 0.010, 0.002, 0.0) and one diffuse p function (alpha = 0.008) multiplied by (1 - (r/rcut)^6)^2, retaining smooth nonzero support in the outer simulation box (r = 12 to 18 a.u.) while enforcing f(rcut) = f'(rcut) = 0 to describe weakly bound fractional-charge density without truncation artifacts. For Li (rcut = 18.0 a.u., Mesh = 1801, dr = 0.01, ecut = 100 Ry, 5s3p = 14 orbitals), the inner four csw_pvqz s orbitals (N=0..3) and inner two p orbitals (N=0,1) were preserved and augmented with one diffuse s (alpha = 0.021) and one diffuse p (alpha = 0.021) function multiplied by (1 - (r/rcut)^2)^2. Within each angular momentum channel, orbitals were orthonormalized by two-pass Simpson-weighted Modified Gram-Schmidt under r^2 dr and subjected to a deterministic subspace-preserving orthogonal rotation so every radial function maintains smooth nonzero support out to rcut - dr, satisfying ABACUS ORB_atomic.cpp uniform-cutoff checks without tail truncation. Hyperparameters were selected strictly on public LiH (0.0058 eV loss, 0.14x csw_pvqz) and five independent non-eval closed-shell molecules (stretched H2 1.10 A, stretched Li2 3.20 A, stretched LiH 2.00 A, H4 dimer, and planar rhombic Li4) with zero plane-wave reference calculations performed on eval/, achieving strong overlap conditioning (lambda_min = 6.97e-3, cond = 286), fast SCF convergence (30 to 44 steps on eval/), and strict safety margins above the 1 meV incompleteness-gap step threshold.",
+  "calculations": [
+    {
+      "system": "sys1",
+      "delta": 0.0,
+      "etot_ev": -31.73757978260595,
+      "log": "logs/sys1_d0.0/running_scf.log"
+    },
+    {
+      "system": "sys1",
+      "delta": 0.2,
+      "etot_ev": -31.83651076495448,
+      "log": "logs/sys1_d0.2/running_scf.log"
+    },
+    {
+      "system": "sys1",
+      "delta": 0.4,
+      "etot_ev": -31.95995546783426,
+      "log": "logs/sys1_d0.4/running_scf.log"
+    },
+    {
+      "system": "sys2",
+      "delta": 0.0,
+      "etot_ev": -385.3203508771267,
+      "log": "logs/sys2_d0.0/running_scf.log"
+    },
+    {
+      "system": "sys2",
+      "delta": 0.2,
+      "etot_ev": -385.6815618964109,
+      "log": "logs/sys2_d0.2/running_scf.log"
+    },
+    {
+      "system": "sys2",
+      "delta": 0.4,
+      "etot_ev": -385.9776524115943,
+      "log": "logs/sys2_d0.4/running_scf.log"
+    },
+    {
+      "system": "sys3",
+      "delta": 0.0,
+      "etot_ev": -207.9626485516348,
+      "log": "logs/sys3_d0.0/running_scf.log"
+    },
+    {
+      "system": "sys3",
+      "delta": 0.2,
+      "etot_ev": -208.3064223664585,
+      "log": "logs/sys3_d0.2/running_scf.log"
+    },
+    {
+      "system": "sys3",
+      "delta": 0.4,
+      "etot_ev": -208.5970448528811,
+      "log": "logs/sys3_d0.4/running_scf.log"
+    }
+  ]
+}
