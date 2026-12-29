@@ -1,0 +1,27 @@
+{
+  "description": "Formal last-resort 13C chemical shift prior table (CDCl3, ppm) used ONLY when a molecule has invalid SMILES, zero carbons, or cannot be evaluated by the neural 3D predictor after geometry retries. Every invocation is logged to stderr.",
+  "fallback_radius_ppm": 15.0,
+  "hybridization_priors": {
+    "carbonyl_acid_ester_amide": 171.0,
+    "carbonyl_ketone_aldehyde": 198.0,
+    "imine_oxime_guanidine": 158.0,
+    "aromatic_heteroatom_attached": 152.0,
+    "aromatic_quaternary": 136.0,
+    "aromatic_ch": 128.0,
+    "alkene_sp2": 126.0,
+    "nitrile_sp": 117.0,
+    "alkyne_sp": 80.0,
+    "sp3_oxygen_attached": 66.0,
+    "sp3_nitrogen_attached": 52.0,
+    "sp3_halogen_attached": 48.0,
+    "sp3_quaternary": 42.0,
+    "sp3_ch": 38.0,
+    "sp3_ch2": 30.0,
+    "sp3_ch3": 19.0,
+    "default_carbon": 128.0
+  },
+  "global_fallback_peaks": [
+    [128.5, 15.0],
+    [30.0, 15.0]
+  ]
+}
