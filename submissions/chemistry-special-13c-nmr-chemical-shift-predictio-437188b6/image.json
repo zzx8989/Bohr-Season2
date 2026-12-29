@@ -1,5 +1,5 @@
 {
-  "image": "registry.dp.tech/dptech/dp/native/prod-4685066/4609258/nmr-13c-csp5@sha256:493e6c7d274f347ea92ef02741f508518d86f6f8c074ada2974d2ffb990d3ff9",
+  "image": "registry.dp.tech/dptech/dp/native/prod-4685066/4609258/nmr-13c-csp5@sha256:97ebf885f19691a24b712362f383338535a2d4eb3e0358f06e01028e185fad84",
   "cmd": ["/opt/solution/run.sh"],
   "args": {"--task": "__TASK_INSTRUCTION__"},
   "envs": {}

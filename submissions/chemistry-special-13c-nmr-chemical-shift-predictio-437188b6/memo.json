@@ -1,25 +1,35 @@
 {
   "task_id": "nmr-shift-prediction",
   "contract_version": "2.0",
-  "method_family": "pretrained-3d-painn-ensemble-csp5-csp5q",
+  "method_family": "hybrid-3d-painn-ft-plus-atom-routed-2d-gnn-hose-pinball-cal",
   "external_data": [
-    "NMRexp 13C (Zenodo DOI 10.5281/zenodo.17296666, CC-BY 4.0) via CSP5 official scaffold-DOI held-out split (Zenodo DOI 10.5281/zenodo.23668018, SHA-256 95a76f869e0a8ebf7214980319455ee6ad27a3b48a888bcd37c780714a6f8084)",
-    "Goodman-lab/CSP5 v0.3.3 pretrained 3D PaiNN checkpoints CSP5-13C & CSP5q-13C (MIT License, trained on NMRexp + Exp22K assigned 13C spectra)"
+    "NMRexp 13C (Zenodo DOI 10.5281/zenodo.17296666, CC-BY 4.0) via CSP5 official scaffold-DOI held-out split (Zenodo DOI 10.5281/zenodo.23668018, SHA-256 95a76f869e0a8ebf7214980319455ee6ad27a3b48a888bcd37c780714a6f8084); strictly leak-free CDCl3 train subset (793,889 spectra; 35,625 test SMILES & 8,979 Murcko scaffolds excluded)",
+    "Goodman-lab/CSP5 v0.3.3 pretrained 3D PaiNN checkpoints CSP5-13C & CSP5q-13C (MIT License), fine-tuned 4 epochs on leak-free CDCl3 competition loss (csp5_cdcl3_ft.pt, csp5q_cdcl3_ft.pt)",
+    "Self-trained full-periodic-table 2D ChemNMR2DNet (GNN2D-13C/fold0_fp16.pt) trained on leak-free nmrexp_cdcl3_train (793,889 spectra) for atom-local sparse routing & 3D-failure rescue",
+    "Deterministic WL-HOSE radii 1-4 table (hose_prior_train.json.gz) built strictly from leak-free train splits (Exp22K shifts + 794K CDCl3 OOD frequencies)"
   ],
   "training_completed": true,
   "inference_only": true,
   "model_artifacts": [
     {
-      "path": "/opt/solution/models/CSP5-13C/best_model.pt",
-      "sha256": "b80f49a8d0486845a26e653386310d5e8d2c0f26b56d0fe5e4b2b4359a7fe39b"
+      "path": "/opt/solution/models/CSP5-13C/cdcl3_ft.pt",
+      "sha256": "0c339a23803a31cb624d6e4b2f19fe25736f36ee04de0ab60079e72cbd12af32"
     },
     {
-      "path": "/opt/solution/models/CSP5q-13C/best_model.pt",
-      "sha256": "8b2c406bfa041cf703bda3805fef4ea45444afd195d22e23b007ed64b3a5b457"
+      "path": "/opt/solution/models/CSP5q-13C/cdcl3_ft.pt",
+      "sha256": "40b13dbc82463b05b7da7b323c893b8a412af8d162407fe80bb8b5aefc13a4ff"
     },
     {
       "path": "/opt/solution/models/CSP5q-13C/model_metadata.json",
       "sha256": "5967c794bc38d6d52b0a0784ace051bbd2470b3606e55f857dbd63453d0ad82c"
+    },
+    {
+      "path": "/opt/solution/models/GNN2D-13C/fold0_fp16.pt",
+      "sha256": "8a1da2408886f62a1c3279b02698d070d278867c4153cd226961c5d5b1241830"
+    },
+    {
+      "path": "/opt/solution/models/hose_prior_train.json.gz",
+      "sha256": "e531149ded5fd64ea6365ab0355f009ffc012c0175d2901d547ecf5e1e091ade"
     },
     {
       "path": "/opt/solution/models/preprocessor_orig.p",
@@ -27,11 +37,15 @@
     },
     {
       "path": "/opt/solution/config.json",
-      "sha256": "de2d445e8802324c6591147cdc538a9978aea094e06bc642e4b91c2472a4ac5a"
+      "sha256": "02420d293281841766af33c4ae24b8074d7ef4a07088dc8c65d051f31ca2d537"
     },
     {
       "path": "/opt/solution/prior_c13.json",
       "sha256": "b7c4857916f11bd4a25e56012268794e4af67df613fa43a84c577a4daf6df934"
+    },
+    {
+      "path": "/opt/solution/radius_calibrator.json",
+      "sha256": "205a3e2b4cf521f8a07b7c592a09feeaeb8da9e3a0ea06d84cf8302892646e91"
     }
   ]
 }

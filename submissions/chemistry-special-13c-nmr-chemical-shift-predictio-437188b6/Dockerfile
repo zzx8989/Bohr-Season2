@@ -28,15 +28,22 @@ RUN python3 -m venv /opt/venv && \
       rdkit==2026.9.3 && \
     PIP_CONFIG_FILE=/dev/null /opt/venv/bin/pip install --no-cache-dir --no-deps csp5==0.3.3
 
+RUN mkdir -p /opt/solution/models/GNN2D-13C
+
 COPY build/run.sh /opt/solution/run.sh
 COPY build/predict.py /opt/solution/predict.py
 COPY build/symmetry.py /opt/solution/symmetry.py
+COPY build/gnn2d_c13.py /opt/solution/gnn2d_c13.py
+COPY build/hose_c13.py /opt/solution/hose_c13.py
 COPY build/config.json /opt/solution/config.json
 COPY build/prior_c13.json /opt/solution/prior_c13.json
+COPY build/radius_calibrator.json /opt/solution/radius_calibrator.json
 COPY build/models/preprocessor_orig.p /opt/solution/models/preprocessor_orig.p
-COPY build/models/CSP5-13C/best_model.pt /opt/solution/models/CSP5-13C/best_model.pt
-COPY build/models/CSP5q-13C/best_model.pt /opt/solution/models/CSP5q-13C/best_model.pt
+COPY build/models/CSP5-13C/cdcl3_ft.pt /opt/solution/models/CSP5-13C/cdcl3_ft.pt
+COPY build/models/CSP5q-13C/cdcl3_ft.pt /opt/solution/models/CSP5q-13C/cdcl3_ft.pt
 COPY build/models/CSP5q-13C/model_metadata.json /opt/solution/models/CSP5q-13C/model_metadata.json
+COPY build/models/GNN2D-13C/fold0_fp16.pt /opt/solution/models/GNN2D-13C/fold0_fp16.pt
+COPY build/models/hose_prior_train.json.gz /opt/solution/models/hose_prior_train.json.gz
 
 # Guarantee Unix LF endings and executable permission on fixed entrypoint
 RUN tr -d '\r' < /opt/solution/run.sh > /opt/solution/run.sh.lf && \

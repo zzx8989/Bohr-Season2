@@ -11,9 +11,13 @@ from typing import Dict, List, Sequence, Tuple
 from rdkit import Chem
 from rdkit.Chem.rdchem import Mol
 
-# Amide / thioamide / carbamate / urea restricted C-N rotation SMARTS:
+# Acyclic amide / thioamide / carbamate / urea restricted C-N rotation SMARTS:
 # Carbonyl/thiocarbonyl carbon bonded to trivalent sp2-like N carrying two carbon substituents.
 _AMIDE_N_SMARTS = Chem.MolFromSmarts("[#6](=[O,S])-[NX3;!R]([#6])([#6])")
+# Cyclic amide / thioamide / carbamate / urea restricted C-N rotation SMARTS:
+_CYCLIC_AMIDE_N_SMARTS = Chem.MolFromSmarts("[#6](=[O,S])-[NX3;R]([#6])([#6])")
+# Cyclic iminium restricted C=N+ rotation SMARTS (e.g. morpholinium / piperidinium):
+_CYCLIC_IMINIUM_N_SMARTS = Chem.MolFromSmarts("[#6]=[NX3+;R]([#6])([#6])")
 
 
 def _restricted_amide_n_indices(mol: Mol) -> set[int]:
@@ -23,37 +27,62 @@ def _restricted_amide_n_indices(mol: Mol) -> set[int]:
     return {m[2] for m in matches}
 
 
+def _restricted_cyclic_amide_n_indices(mol: Mol) -> set[int]:
+    out: set[int] = set()
+    if _CYCLIC_AMIDE_N_SMARTS is not None:
+        for m in mol.GetSubstructMatches(_CYCLIC_AMIDE_N_SMARTS):
+            out.add(m[2])
+    if _CYCLIC_IMINIUM_N_SMARTS is not None:
+        for m in mol.GetSubstructMatches(_CYCLIC_IMINIUM_N_SMARTS):
+            out.add(m[1])
+    return out
+
+
+def _bfs_distances_avoiding(mol: Mol, start: int, blocked: int) -> Dict[int, int]:
+    dist: Dict[int, int] = {start: 0}
+    queue = [start]
+    head = 0
+    while head < len(queue):
+        cur = queue[head]
+        head += 1
+        d = dist[cur]
+        for nb in mol.GetAtomWithIdx(cur).GetNeighbors():
+            ni = nb.GetIdx()
+            if ni == blocked or ni in dist:
+                continue
+            dist[ni] = d + 1
+            queue.append(ni)
+    return dist
+
+
 def carbon_symmetry_groups(
     mol: Mol,
     atom_indices: Sequence[int],
     *,
     protect_amide_rotation: bool = True,
+    protect_cyclic_amide: bool = False,
 ) -> Dict[int, List[int]]:
     """Map each equivalence class key to list of carbon atom indices in `mol`.
 
     Uses RDKit CanonicalRankAtoms(breakTies=False, includeChirality=True) on `mol`.
     When `protect_amide_rotation=True`, two carbon branches attached to the same
     acyclic amide/carbamate/urea N are NOT merged across the restricted C-N bond.
+    When `protect_cyclic_amide=True`, two same-ranked ring carbons adjacent to a
+    cyclic amide/thioamide/carbamate/urea or cyclic iminium N are split by shortest
+    graph distance avoiding N (leaving equidistant opposite ring atoms unsplit).
     """
     ranks = list(Chem.CanonicalRankAtoms(mol, breakTies=False, includeChirality=True))
     groups: Dict[int, List[int]] = defaultdict(list)
 
-    if not protect_amide_rotation:
-        for idx in atom_indices:
-            groups[int(ranks[int(idx)])].append(int(idx))
-        return dict(groups)
-
-    amide_ns = _restricted_amide_n_indices(mol)
-    if not amide_ns:
+    amide_ns = _restricted_amide_n_indices(mol) if protect_amide_rotation else set()
+    cyclic_ns = _restricted_cyclic_amide_n_indices(mol) if protect_cyclic_amide else set()
+    if not amide_ns and not cyclic_ns:
         for idx in atom_indices:
             groups[int(ranks[int(idx)])].append(int(idx))
         return dict(groups)
 
     # Identify carbon atoms belonging to distinct substituents of a restricted amide N.
-    # For each amide N with two same-ranked alpha-carbons (e.g. NMe2, NEt2, N(iPr)2),
-    # assign each branch a unique branch tag so cis/trans substituents remain distinct
-    # while internal symmetry within each substituent (e.g. CH(CH3)2) is still preserved.
-    branch_tag: Dict[int, int] = {}
+    branch_tag: Dict[int, Tuple[int, ...]] = {}
     tag_counter = 1
     for n_idx in sorted(amide_ns):
         n_atom = mol.GetAtomWithIdx(n_idx)
@@ -67,7 +96,6 @@ def carbon_symmetry_groups(
                 for b in nbr.GetBonds()
             )
         ]
-        # Only split if two carbon neighbors on the amide N share the same canonical rank
         rank_counts: Dict[int, List[int]] = defaultdict(list)
         for cn in c_neighbors:
             rank_counts[int(ranks[cn])].append(cn)
@@ -75,26 +103,65 @@ def carbon_symmetry_groups(
             if len(same_rank_cns) < 2:
                 continue
             for cn in same_rank_cns:
-                # BFS from cn without crossing back through n_idx
                 visited = {n_idx, cn}
                 stack = [cn]
                 cur_tag = tag_counter
                 tag_counter += 1
                 while stack:
                     cur = stack.pop()
-                    branch_tag.setdefault(cur, cur_tag)
+                    prev = branch_tag.get(cur, ())
+                    branch_tag[cur] = prev + (cur_tag,)
                     for nb in mol.GetAtomWithIdx(cur).GetNeighbors():
                         nb_idx = nb.GetIdx()
                         if nb_idx not in visited:
                             visited.add(nb_idx)
                             stack.append(nb_idx)
 
+    # Cyclic amide / cyclic iminium: split each ring atom strictly toward its closer alpha-carbon
+    # (shortest path avoiding the amide/iminium N). Equidistant atoms stay unsplit.
+    for n_idx in sorted(cyclic_ns):
+        n_atom = mol.GetAtomWithIdx(n_idx)
+        c_neighbors = [
+            nbr.GetIdx()
+            for nbr in n_atom.GetNeighbors()
+            if nbr.GetAtomicNum() == 6
+            and nbr.IsInRing()
+            and not any(
+                b.GetBondTypeAsDouble() == 2.0
+                and b.GetOtherAtom(nbr).GetAtomicNum() in (8, 16)
+                for b in nbr.GetBonds()
+            )
+            and not (mol.GetBondBetweenAtoms(n_idx, nbr.GetIdx()).GetBondTypeAsDouble() == 2.0)
+        ]
+        rank_counts: Dict[int, List[int]] = defaultdict(list)
+        for cn in c_neighbors:
+            rank_counts[int(ranks[cn])].append(cn)
+        for same_rank_cns in rank_counts.values():
+            if len(same_rank_cns) < 2:
+                continue
+            # Use shortest-path distance from each same-ranked alpha-carbon avoiding n_idx
+            dist_maps = [(cn, _bfs_distances_avoiding(mol, cn, n_idx)) for cn in sorted(same_rank_cns)]
+            cn_tags = {cn: tag_counter + k for k, (cn, _) in enumerate(dist_maps)}
+            tag_counter += len(dist_maps)
+            for idx in atom_indices:
+                i = int(idx)
+                if i == n_idx:
+                    continue
+                dists = [(dmap.get(i, 10**9), cn) for cn, dmap in dist_maps]
+                min_d = min(d for d, _ in dists)
+                if min_d >= 10**9:
+                    continue
+                winners = [cn for d, cn in dists if d == min_d]
+                if len(winners) == 1:
+                    prev = branch_tag.get(i, ())
+                    branch_tag[i] = prev + (cn_tags[winners[0]],)
+
     # Combine (rank, branch_tag) into a deterministic integer key
-    key_map: Dict[Tuple[int, int], int] = {}
+    key_map: Dict[Tuple[int, Tuple[int, ...]], int] = {}
     next_key = 0
     for idx in atom_indices:
         i = int(idx)
-        composite = (int(ranks[i]), branch_tag.get(i, 0))
+        composite = (int(ranks[i]), branch_tag.get(i, ()))
         if composite not in key_map:
             key_map[composite] = next_key
             next_key += 1
@@ -138,6 +205,7 @@ def aggregate_carbon_peaks(
     *,
     dedup_symmetry: bool = True,
     protect_amide_rotation: bool = True,
+    protect_cyclic_amide: bool = False,
     sym_split_guard_ppm: float | None = None,
     merge_threshold_ppm: float = 0.0,
     max_peaks: int = 256,
@@ -163,7 +231,10 @@ def aggregate_carbon_peaks(
             peaks.append((float(atom_shifts[idx]), max(0.0, float(atom_radii[idx]))))
     else:
         groups = carbon_symmetry_groups(
-            mol, sorted_atoms, protect_amide_rotation=protect_amide_rotation
+            mol,
+            sorted_atoms,
+            protect_amide_rotation=protect_amide_rotation,
+            protect_cyclic_amide=protect_cyclic_amide,
         )
         for members in groups.values():
             vals = [float(atom_shifts[m]) for m in members]

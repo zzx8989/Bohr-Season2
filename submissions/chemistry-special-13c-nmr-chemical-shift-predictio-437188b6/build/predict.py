@@ -39,6 +39,18 @@ from csp5.model_registry import SOLVENT_VOCAB, resolve_solvent
 
 from symmetry import aggregate_carbon_peaks, merge_close_peaks
 
+try:
+    import gnn2d_c13
+except ImportError:
+    gnn2d_c13 = None
+
+try:
+    import hose_c13
+except ImportError:
+    hose_c13 = None
+
+CSP5_KNOWN_ELEMENTS = frozenset({"H", "C", "N", "O", "F", "Si", "P", "S", "Cl", "Br", "I"})
+
 RDLogger.DisableLog("rdApp.*")
 
 MAX_OUTPUT_BYTES = 10 * 1024 * 1024
@@ -46,6 +58,73 @@ MAX_ABS_PPM = 1_000_000.0
 MAX_PEAKS = 256
 SHIFT_MIN_PPM = -50.0
 SHIFT_MAX_PPM = 300.0
+ATOM_GUARD_MIN_PPM = -30.0
+ATOM_GUARD_MAX_PPM = 260.0
+MAX_VALID_Q_RAD_PPM = 40.0
+WIDE_PASS_RANGE = (-1e38, 1e38)
+ATOM_GUARD_FALLBACK_RADIUS_PPM = 12.0
+
+
+def _resolve_device(device: str) -> str:
+    """Resolve explicit device ('auto', 'cpu', or 'cuda').
+
+    - 'auto': returns 'cuda' iff torch.cuda.is_available() else 'cpu'.
+    - 'cuda': requires CUDA and raises RuntimeError if unavailable (never silent fallback).
+    - 'cpu': returns 'cpu'.
+    """
+    dev = str(device).strip().lower()
+    if dev == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    if dev == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("Configured device='cuda' but CUDA is unavailable; refusing silent CPU fallback.")
+        return "cuda"
+    if dev == "cpu":
+        return "cpu"
+    raise ValueError(f"Unsupported explicit device setting: {device!r} (use 'auto', 'cpu', or 'cuda')")
+
+
+def _resolve_temperature_k(row: Dict[str, Any], default_k: float = DEFAULT_BOLTZMANN_TEMPERATURE_K) -> float:
+    raw = row.get("temperature_K")
+    if raw is None or isinstance(raw, bool):
+        return float(default_k)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return float(default_k)
+    if math.isfinite(val) and 50.0 <= val <= 1000.0:
+        return round(val, 2)
+    return float(default_k)
+
+
+def _effective_num_conformers_v2(mol_no_h: Mol, requested: int, adaptive: bool = True) -> int:
+    """Ring-aware conformer budget: flexible non-aromatic rings (size >= 5) get multi-conformer sampling."""
+    if requested <= 1:
+        return 1
+    if not adaptive:
+        return int(requested)
+    try:
+        heavy = int(mol_no_h.GetNumHeavyAtoms())
+        rot = int(Lipinski.NumRotatableBonds(mol_no_h))
+        ri = mol_no_h.GetRingInfo()
+        has_flex_ring = any(
+            len(ring) >= 5 and any(not mol_no_h.GetAtomWithIdx(i).GetIsAromatic() for i in ring)
+            for ring in ri.AtomRings()
+        )
+    except Exception:
+        return int(requested)
+
+    if rot <= 0:
+        if not has_flex_ring:
+            return 1
+        return min(int(requested), 8 if heavy < 60 else 5)
+    if heavy >= 80:
+        return min(int(requested), 5)
+    if rot <= 2 and not has_flex_ring:
+        return min(int(requested), 5)
+    if heavy >= 60:
+        return min(int(requested), 10)
+    return int(requested)
 
 
 def _pin_deterministic_rng(seed: int = 0) -> None:
@@ -72,14 +151,7 @@ def _load_local_csp5_artifacts(
     _require_regular_file(weights_path, "model weights")
     _require_regular_file(preprocessor_path, "preprocessor")
 
-    if device == "cuda":
-        if not torch.cuda.is_available():
-            raise RuntimeError("Configured device='cuda' but CUDA is unavailable; refusing silent CPU fallback.")
-        resolved_device = "cuda"
-    elif device == "cpu":
-        resolved_device = "cpu"
-    else:
-        raise ValueError(f"Unsupported explicit device setting: {device!r} (use 'cpu' or 'cuda')")
+    resolved_device = _resolve_device(device)
 
     runtime_dir = Path(core.__file__).resolve().parent / "Predict_SMILES_FF"
     artifacts = core.load_artifacts(
@@ -126,39 +198,52 @@ def _single_conformer_mol(mol: Mol, conf_id: int) -> Mol:
     return out
 
 
-def _optimize_conformers(mol: Mol, conf_ids: Sequence[int], ff_max_iters: int) -> List[dict]:
+def _optimize_conformers(
+    mol: Mol,
+    conf_ids: Sequence[int],
+    ff_max_iters: int,
+    mmff_variant: str = "MMFF94",
+    allow_unoptimized_fallback: bool = False,
+) -> List[dict]:
+    variant = str(mmff_variant or "MMFF94")
     mmff_has = AllChem.MMFFHasAllMoleculeParams(mol)
-    mmff_props = AllChem.MMFFGetMoleculeProperties(mol) if mmff_has else None
+    mmff_props = AllChem.MMFFGetMoleculeProperties(mol, mmffVariant=variant) if mmff_has else None
     uff_has = AllChem.UFFHasAllMoleculeParams(mol) if hasattr(AllChem, "UFFHasAllMoleculeParams") else True
 
+    valid_conf_ids = {int(c.GetId()) for c in mol.GetConformers()}
     records: List[dict] = []
     for cid in conf_ids:
+        cid_i = int(cid)
+        if cid_i < 0 or cid_i not in valid_conf_ids:
+            continue
         energy = None
         method = None
         optimized = False
-        if mmff_has:
+        if mmff_has and mmff_props is not None:
             try:
-                status = AllChem.MMFFOptimizeMolecule(mol, maxIters=int(ff_max_iters), confId=int(cid))
+                status = AllChem.MMFFOptimizeMolecule(
+                    mol, mmffVariant=variant, maxIters=int(ff_max_iters), confId=cid_i
+                )
             except Exception:
                 status = -1
             if status in (0, 1):
                 try:
-                    ff = AllChem.MMFFGetMoleculeForceField(mol, mmff_props, confId=int(cid))
+                    ff = AllChem.MMFFGetMoleculeForceField(mol, mmff_props, confId=cid_i)
                     e_val = float(ff.CalcEnergy())
                     energy = e_val if math.isfinite(e_val) else None
                 except Exception:
                     energy = None
-                method = "MMFF"
+                method = variant
                 optimized = True
 
         if not optimized and uff_has:
             try:
-                status = AllChem.UFFOptimizeMolecule(mol, maxIters=int(ff_max_iters), confId=int(cid))
+                status = AllChem.UFFOptimizeMolecule(mol, maxIters=int(ff_max_iters), confId=cid_i)
             except Exception:
                 status = -1
             if status in (0, 1):
                 try:
-                    ff = AllChem.UFFGetMoleculeForceField(mol, confId=int(cid))
+                    ff = AllChem.UFFGetMoleculeForceField(mol, confId=cid_i)
                     e_val = float(ff.CalcEnergy())
                     energy = e_val if math.isfinite(e_val) else None
                 except Exception:
@@ -167,14 +252,30 @@ def _optimize_conformers(mol: Mol, conf_ids: Sequence[int], ff_max_iters: int) -
                 optimized = True
 
         if optimized:
-            m_single = _single_conformer_mol(mol, int(cid))
+            m_single = _single_conformer_mol(mol, cid_i)
             if _geometry_failure_reason(m_single) is None:
                 records.append(
                     {
                         "mol": m_single,
-                        "conformer_id": int(cid),
+                        "conformer_id": cid_i,
                         "energy": energy,
                         "energy_method": method,
+                    }
+                )
+
+    if not records and allow_unoptimized_fallback:
+        for cid in conf_ids:
+            cid_i = int(cid)
+            if cid_i < 0 or cid_i not in valid_conf_ids:
+                continue
+            m_single = _single_conformer_mol(mol, cid_i)
+            if _geometry_failure_reason(m_single) is None:
+                records.append(
+                    {
+                        "mol": m_single,
+                        "conformer_id": cid_i,
+                        "energy": None,
+                        "energy_method": "ETKDG_raw",
                     }
                 )
 
@@ -191,6 +292,8 @@ def _embed_canonical_primary(
     ff_max_iters: int,
     time_budget_s: float,
     adaptive_conformers: bool,
+    prune_rms_thresh: float = 0.25,
+    mmff_variant: str = "MMFF94",
 ) -> Tuple[List[dict], str | None]:
     """Fast O(N) canonical 3D embedding without exponential explicit-H GetSubstructMatch."""
     key = _canonical_key(mol_no_h)
@@ -199,17 +302,24 @@ def _embed_canonical_primary(
         return [], "canonical_parse_failed"
     canonical_mol = Chem.AddHs(canonical_no_h)
     base_seed = _seed_from_key(key)
-    target_confs = core._effective_num_conformers(
+    target_confs = _effective_num_conformers_v2(
         canonical_no_h, requested=int(num_conformers), adaptive=bool(adaptive_conformers)
     )
 
     conf_ids: List[int] = []
-    if core._should_use_2d_coords_fallback(canonical_no_h):
+    used_2d_fallback = bool(core._should_use_2d_coords_fallback(canonical_no_h))
+    if used_2d_fallback:
         conf_ids = core._add_2d_conformers_with_z_jitter(canonical_mol, base_seed, num_conformers=target_confs)
     else:
         params = AllChem.ETKDGv3()
         if hasattr(params, "timeout"):
             params.timeout = 5
+        if hasattr(params, "useSmallRingTorsions"):
+            params.useSmallRingTorsions = True
+        if hasattr(params, "useMacrocycleTorsions"):
+            params.useMacrocycleTorsions = True
+        if target_confs > 1 and prune_rms_thresh > 0.0:
+            params.pruneRmsThresh = float(prune_rms_thresh)
         started = time.monotonic()
         stereo_fail = False
         out_of_time = False
@@ -223,7 +333,11 @@ def _embed_canonical_primary(
             if target_confs <= 1:
                 ids = [0] if AllChem.EmbedMolecule(canonical_mol, params=params) == 0 else []
             else:
-                ids = [int(c) for c in AllChem.EmbedMultipleConfs(canonical_mol, numConfs=target_confs, params=params)]
+                ids = [
+                    int(c)
+                    for c in AllChem.EmbedMultipleConfs(canonical_mol, numConfs=target_confs, params=params)
+                    if int(c) >= 0
+                ]
             if not ids:
                 continue
             good = []
@@ -243,14 +357,25 @@ def _embed_canonical_primary(
                 return [], "embed_time_budget"
             return [], "embed_failed"
 
-    records = _optimize_conformers(canonical_mol, conf_ids, ff_max_iters=ff_max_iters)
+    records = _optimize_conformers(
+        canonical_mol,
+        conf_ids,
+        ff_max_iters=ff_max_iters,
+        mmff_variant=mmff_variant,
+        allow_unoptimized_fallback=not used_2d_fallback,
+    )
     if not records:
         return [], "ff_or_close_contact_failed"
     return records, None
 
 
-def _embed_canonical_retry_3d(mol_no_h: Mol, *, ff_max_iters: int = 200) -> Tuple[List[dict], str | None]:
-    """Per-molecule 3D geometry retry (relaxed chirality / random coords -> 2D+z-jitter) for same CSP5 model."""
+def _embed_canonical_retry_3d(
+    mol_no_h: Mol,
+    *,
+    ff_max_iters: int = 200,
+    mmff_variant: str = "MMFF94",
+) -> Tuple[List[dict], str | None]:
+    """Per-molecule 3D geometry retry preserving chirality first, then relaxing only as last resort."""
     key = _canonical_key(mol_no_h)
     canonical_no_h = Chem.MolFromSmiles(key)
     if canonical_no_h is None:
@@ -262,7 +387,36 @@ def _embed_canonical_retry_3d(mol_no_h: Mol, *, ff_max_iters: int = 200) -> Tupl
 
     errors: List[str] = []
 
-    # Retry A: ETKDGv3 with random coords & enforceChirality=False (handles impossible bridge stereo / cages)
+    # Stage 1: ETKDGv3 random coords keeping enforceChirality=True + ring/macrocycle torsions
+    try:
+        cmol = Chem.AddHs(canonical_no_h)
+        params = AllChem.ETKDGv3()
+        params.useRandomCoords = True
+        params.enforceChirality = True
+        if hasattr(params, "useSmallRingTorsions"):
+            params.useSmallRingTorsions = True
+        if hasattr(params, "useMacrocycleTorsions"):
+            params.useMacrocycleTorsions = True
+        if hasattr(params, "maxIterations"):
+            params.maxIterations = 2000
+        params.randomSeed = base_seed
+        if hasattr(params, "timeout"):
+            params.timeout = 4
+        if AllChem.EmbedMolecule(cmol, params=params) == 0:
+            recs = _optimize_conformers(cmol, [0], ff_max_iters=ff_max_iters, mmff_variant=mmff_variant)
+            if recs:
+                return recs, None
+            m_raw = _single_conformer_mol(cmol, 0)
+            raw_geom_err = _geometry_failure_reason(m_raw)
+            if raw_geom_err is None:
+                return [{"mol": m_raw, "conformer_id": 0, "energy": None, "energy_method": "ETKDG_raw", "conformer_rank": 0}], None
+            errors.append(f"retry_s1_geom:{raw_geom_err}")
+        else:
+            errors.append("retry_s1_embed_failed")
+    except Exception as exc:
+        errors.append(f"retry_s1_exc:{type(exc).__name__}:{exc}")
+
+    # Stage 2: Relax chirality ONLY if Stage 1 failed (impossible bridge stereo / cages)
     try:
         cmol = Chem.AddHs(canonical_no_h)
         params = AllChem.ETKDGv3()
@@ -272,31 +426,32 @@ def _embed_canonical_retry_3d(mol_no_h: Mol, *, ff_max_iters: int = 200) -> Tupl
         if hasattr(params, "timeout"):
             params.timeout = 4
         if AllChem.EmbedMolecule(cmol, params=params) == 0:
-            recs = _optimize_conformers(cmol, [0], ff_max_iters=ff_max_iters)
+            print(f"[RETRY-3D-RELAX-CHIRAL] frag={key[:60]}", file=sys.stderr, flush=True)
+            recs = _optimize_conformers(cmol, [0], ff_max_iters=ff_max_iters, mmff_variant=mmff_variant)
             if recs:
                 return recs, None
-            # Even unoptimized 3D coords may be geometry-valid for non-MMFF elements (e.g. Se/Pd)
             m_raw = _single_conformer_mol(cmol, 0)
             raw_geom_err = _geometry_failure_reason(m_raw)
             if raw_geom_err is None:
                 return [{"mol": m_raw, "conformer_id": 0, "energy": None, "energy_method": "ETKDG_raw", "conformer_rank": 0}], None
-            errors.append(f"retry_a_geom:{raw_geom_err}")
+            errors.append(f"retry_s2_geom:{raw_geom_err}")
         else:
-            errors.append("retry_a_embed_failed")
+            errors.append("retry_s2_embed_failed")
     except Exception as exc:
-        errors.append(f"retry_a_exc:{type(exc).__name__}:{exc}")
+        errors.append(f"retry_s2_exc:{type(exc).__name__}:{exc}")
 
-    # Retry B: Deterministic 2D coordinates + tiny z-jitter, ONLY accepted if MMFF/UFF optimizes into 3D
-    # (never feed unoptimized planar 2D coords into a 3D PaiNN model).
+    # Stage 3: Deterministic 2D coordinates + tiny z-jitter, ONLY accepted if MMFF/UFF optimizes into 3D
     try:
         cmol = Chem.AddHs(canonical_no_h)
         cids = core._add_2d_conformers_with_z_jitter(cmol, base_seed, num_conformers=1)
-        recs = _optimize_conformers(cmol, cids, ff_max_iters=min(ff_max_iters, 100))
+        recs = _optimize_conformers(
+            cmol, cids, ff_max_iters=min(ff_max_iters, 100), mmff_variant=mmff_variant
+        )
         if recs:
             return recs, None
-        errors.append("retry_b_ff_failed")
+        errors.append("retry_s3_ff_failed")
     except Exception as exc:
-        errors.append(f"retry_b_exc:{type(exc).__name__}:{exc}")
+        errors.append(f"retry_s3_exc:{type(exc).__name__}:{exc}")
 
     return [], ";".join(errors) if errors else "retry_3d_exhausted"
 
@@ -312,6 +467,9 @@ def _predict_single_artifact_batch(
     batch_size: int,
 ):
     atom_indices = [_atom_indices_for_nucleus(m, "13C") for m in mols_ready]
+    guard_kwargs = _shift_guard_kwargs("13C")
+    # Bypass whole-molecule dropping for shift outliers; per-atom guarding runs after aggregation.
+    guard_kwargs["shift_ppm_range"] = WIDE_PASS_RANGE
     df_pred, failures = core._predict_from_mols_ready(
         mols_ready=mols_ready,
         atom_indices=atom_indices,
@@ -322,7 +480,7 @@ def _predict_single_artifact_batch(
         extra_cols=extra_cols,
         solvent_ids_per_mol=_solvent_ids_for(solvent_id, len(mols_ready)),
         molecule_ids_per_mol=molecule_ids,
-        **_shift_guard_kwargs("13C"),
+        **guard_kwargs,
     )
     dropped = _guard_dropped_molecule_ids(df_pred)
     if dropped and not df_pred.empty:
@@ -420,38 +578,53 @@ def _aggregate_conformer_df(
                 flush=True,
             )
 
+    # Filter out-of-range/non-finite per-conformer shifts strictly per atom so one blowing-up
+    # conformer cannot poison the Boltzmann/median aggregate of valid conformers.
+    valid_shift = np.isfinite(shifts) & (shifts >= ATOM_GUARD_MIN_PPM) & (shifts <= ATOM_GUARD_MAX_PPM)
+    g_valid_cnt = np.add.reduceat(valid_shift.astype(np.int64), starts)
+
     # Fast vectorized Boltzmann path for all valid groups simultaneously
     if use_boltz_group.any():
         assert energies is not None
         rt = GAS_CONSTANT_KCAL_PER_MOL_K * float(temperature_k)
         # Mask energies of non-Boltzmann rows to 0.0 solely to avoid NaN in reduceat; their outputs are ignored
         safe_e = np.where(np.isfinite(energies), energies, 0.0)
+        safe_shifts = np.where(valid_shift, shifts, 0.0)
         g_emin = np.minimum.reduceat(safe_e, starts)
         shifted = safe_e - np.repeat(g_emin, counts)
         raw_w = np.exp(-shifted / rt)
+        raw_w = np.where(valid_shift, raw_w, 0.0)
         g_wsum = np.add.reduceat(raw_w, starts)
         weights = raw_w / np.repeat(np.where(g_wsum > 0.0, g_wsum, 1.0), counts)
 
-        b_shift = np.add.reduceat(weights * shifts, starts)
-        diff2 = (shifts - np.repeat(b_shift, counts)) ** 2
+        b_shift = np.add.reduceat(weights * safe_shifts, starts)
+        diff2 = (safe_shifts - np.repeat(b_shift, counts)) ** 2
         b_std = np.sqrt(np.maximum(0.0, np.add.reduceat(weights * diff2, starts)))
         if has_q:
             assert q05_arr is not None and q50_arr is not None and q95_arr is not None
-            b_q05 = np.add.reduceat(weights * q05_arr, starts)
-            b_q50 = np.add.reduceat(weights * q50_arr, starts)
-            b_q95 = np.add.reduceat(weights * q95_arr, starts)
+            safe_q05 = np.where(valid_shift & np.isfinite(q05_arr), q05_arr, 0.0)
+            safe_q50 = np.where(valid_shift & np.isfinite(q50_arr), q50_arr, 0.0)
+            safe_q95 = np.where(valid_shift & np.isfinite(q95_arr), q95_arr, 0.0)
+            b_q05 = np.add.reduceat(weights * safe_q05, starts)
+            b_q50 = np.add.reduceat(weights * safe_q50, starts)
+            b_q95 = np.add.reduceat(weights * safe_q95, starts)
 
         for gi in np.flatnonzero(use_boltz_group):
             mid = int(g_mids[gi])
             ai = int(g_aids[gi])
+            if float(g_wsum[gi]) <= 0.0 or int(g_valid_cnt[gi]) * 2 < int(counts[gi]):
+                out.setdefault(mid, {})[ai] = {"shift": float("nan"), "conf_std": 0.0}
+                continue
             entry: Dict[str, float] = {
                 "shift": float(b_shift[gi]),
                 "conf_std": float(b_std[gi]),
             }
             if has_q:
                 q05_v, q50_v, q95_v = float(b_q05[gi]), float(b_q50[gi]), float(b_q95[gi])
-                entry["q_rad"] = max(0.0, 0.5 * (q95_v - q05_v))
-                entry["q_max_rad"] = max(0.0, q95_v - q50_v, q50_v - q05_v)
+                q_rad = max(0.0, 0.5 * (q95_v - q05_v))
+                q_max_rad = max(0.0, q95_v - q50_v, q50_v - q05_v)
+                entry["q_rad"] = q_rad if (math.isfinite(q_rad) and q_rad <= MAX_VALID_Q_RAD_PPM) else float("nan")
+                entry["q_max_rad"] = q_max_rad if (math.isfinite(q_max_rad) and q_max_rad <= MAX_VALID_Q_RAD_PPM) else float("nan")
             out.setdefault(mid, {})[ai] = entry
 
     # Fast NumPy-slice median path for non-Boltzmann / fallback groups
@@ -460,26 +633,36 @@ def _aggregate_conformer_df(
         s0, s1 = int(starts[gi]), int(ends[gi])
         mid = int(g_mids[gi])
         ai = int(g_aids[gi])
-        if s1 - s0 == 1:
-            entry = {"shift": float(shifts[s0]), "conf_std": 0.0}
+        vmask = valid_shift[s0:s1]
+        sl_v = shifts[s0:s1][vmask]
+        if len(sl_v) == 0 or len(sl_v) * 2 < int(counts[gi]):
+            out.setdefault(mid, {})[ai] = {"shift": float("nan"), "conf_std": 0.0}
+            continue
+        if len(sl_v) == 1:
+            entry = {"shift": float(sl_v[0]), "conf_std": 0.0}
             if has_q:
                 assert q05_arr is not None and q50_arr is not None and q95_arr is not None
-                q05_v, q50_v, q95_v = float(q05_arr[s0]), float(q50_arr[s0]), float(q95_arr[s0])
-                entry["q_rad"] = max(0.0, 0.5 * (q95_v - q05_v))
-                entry["q_max_rad"] = max(0.0, q95_v - q50_v, q50_v - q05_v)
+                q05_v = float(q05_arr[s0:s1][vmask][0])
+                q50_v = float(q50_arr[s0:s1][vmask][0])
+                q95_v = float(q95_arr[s0:s1][vmask][0])
+                q_rad = max(0.0, 0.5 * (q95_v - q05_v))
+                q_max_rad = max(0.0, q95_v - q50_v, q50_v - q05_v)
+                entry["q_rad"] = q_rad if (math.isfinite(q_rad) and q_rad <= MAX_VALID_Q_RAD_PPM) else float("nan")
+                entry["q_max_rad"] = q_max_rad if (math.isfinite(q_max_rad) and q_max_rad <= MAX_VALID_Q_RAD_PPM) else float("nan")
         else:
-            sl = shifts[s0:s1]
             entry = {
-                "shift": float(np.median(sl)),
-                "conf_std": float(np.std(sl)),
+                "shift": float(np.median(sl_v)),
+                "conf_std": float(np.std(sl_v)),
             }
             if has_q:
                 assert q05_arr is not None and q50_arr is not None and q95_arr is not None
-                q05_v = float(np.median(q05_arr[s0:s1]))
-                q50_v = float(np.median(q50_arr[s0:s1]))
-                q95_v = float(np.median(q95_arr[s0:s1]))
-                entry["q_rad"] = max(0.0, 0.5 * (q95_v - q05_v))
-                entry["q_max_rad"] = max(0.0, q95_v - q50_v, q50_v - q05_v)
+                q05_v = float(np.median(q05_arr[s0:s1][vmask]))
+                q50_v = float(np.median(q50_arr[s0:s1][vmask]))
+                q95_v = float(np.median(q95_arr[s0:s1][vmask]))
+                q_rad = max(0.0, 0.5 * (q95_v - q05_v))
+                q_max_rad = max(0.0, q95_v - q50_v, q50_v - q05_v)
+                entry["q_rad"] = q_rad if (math.isfinite(q_rad) and q_rad <= MAX_VALID_Q_RAD_PPM) else float("nan")
+                entry["q_max_rad"] = q_max_rad if (math.isfinite(q_max_rad) and q_max_rad <= MAX_VALID_Q_RAD_PPM) else float("nan")
         out.setdefault(mid, {})[ai] = entry
 
     return out
@@ -609,6 +792,215 @@ def _extract_unique_carbon_fragments(smiles: str) -> Tuple[Optional[List[Tuple[s
     return unique_frags, None
 
 
+def _is_valid_shift(val: float) -> bool:
+    return math.isfinite(val) and ATOM_GUARD_MIN_PPM <= val <= ATOM_GUARD_MAX_PPM
+
+
+def _compute_atom_topology_distances(mol_no_h: Mol) -> Tuple[Dict[int, int], Dict[int, int]]:
+    """Compute per-carbon shortest graph distance to nearest non-CSP5 element and nearest formal charge."""
+    c_atoms = [a.GetIdx() for a in mol_no_h.GetAtoms() if a.GetAtomicNum() == 6]
+    unk_idx = [a.GetIdx() for a in mol_no_h.GetAtoms() if a.GetSymbol() not in CSP5_KNOWN_ELEMENTS]
+    chg_idx = [a.GetIdx() for a in mol_no_h.GetAtoms() if a.GetFormalCharge() != 0]
+    if not unk_idx and not chg_idx:
+        return {ci: 99 for ci in c_atoms}, {ci: 99 for ci in c_atoms}
+    dmat = Chem.GetDistanceMatrix(mol_no_h)
+    dist_unk = {ci: int(min((dmat[ci, u] for u in unk_idx), default=99)) for ci in c_atoms}
+    dist_chg = {ci: int(min((dmat[ci, u] for u in chg_idx), default=99)) for ci in c_atoms}
+    return dist_unk, dist_chg
+
+
+def _eval_calibrator_radius(feat: Sequence[float], calibrator: Dict[str, Any]) -> float:
+    bias = float(calibrator["bias"])
+    weights = calibrator["weights"]
+    raw = bias + sum(float(x) * float(w) for x, w in zip(feat, weights))
+    r_min = float(calibrator.get("r_min", 0.08))
+    r_max = float(calibrator.get("r_max", 18.0))
+    return max(r_min, min(r_max, raw))
+
+
+def _merge_and_guard_atom_predictions(
+    mol: Mol,
+    atoms_c: Dict[int, Dict[str, float]],
+    atoms_q: Optional[Dict[int, Dict[str, float]]],
+    *,
+    prior_cfg: Dict[str, Any],
+    center_mode: str,
+    blend_weight: float,
+    radius_mode: str,
+    q_scale: float,
+    q_floor_ppm: float,
+    const_radius_ppm: float,
+    atoms_c_ft: Optional[Dict[int, Dict[str, float]]] = None,
+    atoms_q_ft: Optional[Dict[int, Dict[str, float]]] = None,
+    ft_blend_weight: float = 0.0,
+    atoms_gnn: Optional[Dict[int, Dict[str, float]]] = None,
+    atoms_hose: Optional[Dict[int, Dict[str, float]]] = None,
+    dist_unk: Optional[Dict[int, int]] = None,
+    dist_chg: Optional[Dict[int, int]] = None,
+    is_retry_or_raw: bool = False,
+    gnn_routing: Optional[Dict[str, float]] = None,
+    calibrator: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[int, float], Dict[int, float], int]:
+    """Combine 3D CSP5/CSP5q (+ optional FT) and 2D ChemNMR2DNet with atom-local routing & guarding."""
+    shifts: Dict[int, float] = {}
+    radii: Dict[int, float] = {}
+    n_repaired = 0
+    priors = prior_cfg["hybridization_priors"]
+    rcfg = gnn_routing or {}
+    w_base = float(rcfg.get("w_base", 0.0))
+    w_unk_d1 = float(rcfg.get("w_unk_d1", 1.0))
+    w_unk_d2 = float(rcfg.get("w_unk_d2", 0.85))
+    w_unk_d3 = float(rcfg.get("w_unk_d3", 0.30))
+    w_unk_far = float(rcfg.get("w_unk_far", 0.0))
+    w_chg_d01 = float(rcfg.get("w_chg_d01", 0.0))
+    w_raw = float(rcfg.get("w_raw", 0.35))
+
+    # Iterate over all carbon atoms present in 3D or 2D predictions
+    c_keys = sorted(set(atoms_c.keys()) | (set(atoms_gnn.keys()) if atoms_gnn else set()))
+    if not c_keys:
+        c_keys = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() == 6]
+
+    for ai in c_keys:
+        def _valid_shift(d: Optional[Dict[int, Dict[str, float]]]) -> Optional[float]:
+            if d is None or ai not in d:
+                return None
+            v = float(d[ai].get("shift", float("nan")))
+            return v if _is_valid_shift(v) else None
+
+        sc0 = _valid_shift(atoms_c)
+        sq0 = _valid_shift(atoms_q)
+        sc1 = _valid_shift(atoms_c_ft) if ft_blend_weight > 0.0 else None
+        sq1 = _valid_shift(atoms_q_ft) if ft_blend_weight > 0.0 else None
+
+        def _mix_ft(v0: Optional[float], v1: Optional[float]) -> Optional[float]:
+            if v0 is not None and v1 is not None:
+                return (1.0 - ft_blend_weight) * v0 + ft_blend_weight * v1
+            if v1 is not None and ft_blend_weight >= 1.0:
+                return v1
+            return v0 if v0 is not None else v1
+
+        sc = _mix_ft(sc0, sc1)
+        sq = _mix_ft(sq0, sq1)
+        sc_ok = sc is not None
+        sq_ok = sq is not None
+
+        if center_mode == "csp5":
+            s_3d = sc if sc_ok else (sq if sq_ok else None)
+        elif center_mode == "csp5q":
+            s_3d = sq if sq_ok else (sc if sc_ok else None)
+        elif center_mode == "blend":
+            if sc_ok and sq_ok:
+                s_3d = blend_weight * sc + (1.0 - blend_weight) * sq
+            elif sc_ok:
+                s_3d = sc
+            elif sq_ok:
+                s_3d = sq
+            else:
+                s_3d = None
+        else:
+            raise ValueError(f"Unknown center_mode: {center_mode}")
+
+        g_info = atoms_gnn.get(ai, {}) if atoms_gnn is not None else {}
+        sg_raw = float(g_info.get("shift", float("nan")))
+        s_2d = sg_raw if _is_valid_shift(sg_raw) else None
+        g_rad = float(g_info.get("radius", 1.2))
+        if not math.isfinite(g_rad):
+            g_rad = 1.2
+        g_fstd = float(g_info.get("fold_std", 0.0))
+        if not math.isfinite(g_fstd):
+            g_fstd = 0.0
+
+        du = dist_unk.get(ai, 99) if dist_unk is not None else 99
+        dc = dist_chg.get(ai, 99) if dist_chg is not None else 99
+
+        wg = w_base
+        if du < 99:
+            if du <= 1:
+                wg = max(wg, w_unk_d1)
+            elif du == 2:
+                wg = max(wg, w_unk_d2)
+            elif du == 3:
+                wg = max(wg, w_unk_d3)
+            else:
+                wg = max(wg, w_unk_far)
+        if dc <= 1:
+            wg = max(wg, w_chg_d01)
+        if is_retry_or_raw:
+            wg = max(wg, w_raw)
+
+        csp5_repaired = False
+        if s_3d is not None and s_2d is not None:
+            s_val = (1.0 - wg) * s_3d + wg * s_2d
+            fam_diff = abs(s_3d - s_2d)
+        elif s_2d is not None:
+            s_val = s_2d
+            csp5_repaired = True
+            fam_diff = 3.0
+            n_repaired += 1
+        elif s_3d is not None:
+            s_val = s_3d
+            fam_diff = 2.0
+        else:
+            s_val = None
+            fam_diff = 10.0
+
+        if s_val is None or not _is_valid_shift(s_val):
+            atom = mol.GetAtomWithIdx(int(ai))
+            s_val = _hybridization_prior_for_carbon(atom, priors)
+            r_val = float(ATOM_GUARD_FALLBACK_RADIUS_PPM)
+            n_repaired += 1
+        else:
+            q_src = atoms_q_ft if (ft_blend_weight >= 0.5 and atoms_q_ft is not None and ai in atoms_q_ft) else atoms_q
+            q_info = q_src.get(ai, {}) if q_src is not None else {}
+            q_rad_raw = float(q_info.get("q_rad", float("nan")))
+            q_max_raw = float(q_info.get("q_max_rad", float("nan")))
+            q_rad_eff = q_rad_raw if math.isfinite(q_rad_raw) else g_rad
+            q_max_eff = q_max_raw if math.isfinite(q_max_raw) else q_rad_eff
+            q_skew = max(0.0, 2.0 * (q_max_eff - q_rad_eff))
+            conf_std = float(atoms_c.get(ai, {}).get("conf_std", 0.0))
+            if not math.isfinite(conf_std):
+                conf_std = 0.0
+
+            if radius_mode == "pinball_calibrator" and calibrator is not None:
+                h_info = atoms_hose.get(ai, {}) if atoms_hose is not None else {}
+                lc2 = float(h_info.get("log_cdcl3_c2", 0.0))
+                lc3 = float(h_info.get("log_cdcl3_c3", 0.0))
+                hiqr = float(h_info.get("hose_iqr", 4.0))
+                feat = [
+                    min(15.0, max(0.0, q_rad_eff)),
+                    min(15.0, max(0.0, q_skew)),
+                    min(15.0, max(0.0, g_rad)),
+                    min(10.0, max(0.0, conf_std)),
+                    min(25.0, max(0.0, fam_diff)),
+                    min(15.0, max(0.0, g_fstd)),
+                    1.0 / (1.0 + lc2),
+                    1.0 / (1.0 + lc3),
+                    min(12.0, max(0.0, hiqr)),
+                    1.0 if 50.0 <= s_val < 100.0 else 0.0,
+                    1.0 if 100.0 <= s_val < 155.0 else 0.0,
+                    1.0 if s_val >= 155.0 else 0.0,
+                    1.0 if du <= 2 else 0.0,
+                    1.0 if dc <= 1 else 0.0,
+                    1.0 if is_retry_or_raw else 0.0,
+                    1.0 if csp5_repaired else 0.0,
+                ]
+                r_val = _eval_calibrator_radius(feat, calibrator)
+            elif radius_mode == "constant" or q_src is None or ai not in q_src or not sq_ok:
+                r_val = max(q_floor_ppm, g_rad) if (csp5_repaired and atoms_gnn is not None) else const_radius_ppm
+            elif radius_mode == "csp5q_half_q90":
+                r_val = max(q_floor_ppm, q_scale * q_rad_raw) if math.isfinite(q_rad_raw) else const_radius_ppm
+            elif radius_mode == "csp5q_max_q90":
+                r_val = max(q_floor_ppm, q_scale * q_max_raw) if math.isfinite(q_max_raw) else const_radius_ppm
+            else:
+                raise ValueError(f"Unknown radius_mode: {radius_mode}")
+            if not math.isfinite(r_val) or r_val < 0.0:
+                r_val = const_radius_ppm
+
+        shifts[ai] = float(s_val)
+        radii[ai] = float(r_val)
+    return shifts, radii, n_repaired
+
+
 def predict_batch(
     rows: List[Dict[str, Any]],
     *,
@@ -616,6 +1008,11 @@ def predict_batch(
     prior_cfg: Dict[str, Any],
     artifacts_c,
     artifacts_q=None,
+    artifacts_c_ft=None,
+    artifacts_q_ft=None,
+    artifacts_gnn=None,
+    hose_lookup=None,
+    calibrator: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, List[List[float]]], Dict[str, int]]:
     _pin_deterministic_rng(0)
     solvent_res = resolve_solvent("CDCl3", SOLVENT_VOCAB)
@@ -624,18 +1021,23 @@ def predict_batch(
     num_conformers = int(cfg.get("num_conformers", 1))
     max_embed_tries = int(cfg.get("max_embed_tries", 8))
     ff_max_iters = int(cfg.get("ff_max_iters", 200))
+    mmff_variant = str(cfg.get("mmff_variant", "MMFF94"))
+    prune_rms_thresh = float(cfg.get("prune_rms_thresh", 0.25))
     embed_time_budget_s = float(cfg.get("embed_time_budget_s", 5.0))
     adaptive_conformers = bool(cfg.get("adaptive_conformers", True))
     batch_size = int(cfg.get("batch_size", 64))
     conformer_agg = str(cfg.get("conformer_agg", "median"))
     center_mode = str(cfg.get("center_mode", "csp5"))
     blend_weight = float(cfg.get("blend_weight", 0.5))
+    ft_blend_weight = float(cfg.get("ft_blend_weight", 0.0))
+    gnn_routing = cfg.get("gnn_routing") or {}
     radius_mode = str(cfg.get("radius_mode", "constant"))
     const_radius_ppm = float(cfg.get("const_radius_ppm", 1.8))
     q_scale = float(cfg.get("q_scale", 1.4))
     q_floor_ppm = float(cfg.get("q_floor_ppm", 0.25))
     dedup_symmetry = bool(cfg.get("dedup_symmetry", True))
     protect_amide = bool(cfg.get("protect_amide_rotation", True))
+    protect_cyclic_amide = bool(cfg.get("protect_cyclic_amide", False))
     sym_guard = cfg.get("sym_split_guard_ppm", None)
     if sym_guard is not None:
         sym_guard = float(sym_guard)
@@ -646,17 +1048,21 @@ def predict_batch(
         "n_unique_frags": 0,
         "n_primary_ok": 0,
         "n_retry_3d_ok": 0,
+        "n_gnn2d_only": 0,
         "n_prior_fallback": 0,
+        "n_atom_guard_repaired": 0,
     }
 
     # Step 1: Parse inputs & collect unique carbon-containing fragments
     row_frags: Dict[str, List[str]] = {}
+    row_temp_k: Dict[str, float] = {}
     row_parse_err: Dict[str, str] = {}
     frag_mol_by_key: Dict[str, Mol] = {}
 
     for row in rows:
         qid = row["id"]
         smi = row["smiles"]
+        row_temp_k[qid] = _resolve_temperature_k(row)
         frags, err = _extract_unique_carbon_fragments(smi)
         if err is not None or not frags:
             row_parse_err[qid] = err or "parse_failed"
@@ -672,8 +1078,33 @@ def predict_batch(
     frag_keys = list(frag_mol_by_key.keys())
     stats["n_unique_frags"] = len(frag_keys)
 
+    # Canonical reparsed 2D mols so heavy atom indices match Chem.AddHs(Chem.MolFromSmiles(fkey)) 1-to-1
+    frag_can_mol: Dict[str, Mol] = {}
+    frag_dist_unk: Dict[str, Dict[int, int]] = {}
+    frag_dist_chg: Dict[str, Dict[int, int]] = {}
+    for fkey in frag_keys:
+        cm = Chem.MolFromSmiles(fkey) or frag_mol_by_key[fkey]
+        frag_can_mol[fkey] = cm
+        du, dc = _compute_atom_topology_distances(cm)
+        frag_dist_unk[fkey] = du
+        frag_dist_chg[fkey] = dc
+
+    # Optional 2D full-element ChemNMR2DNet predictions on ALL unique fragments (3D-failure immune!)
+    frag_gnn_preds: Dict[str, Dict[int, Dict[str, float]]] = {}
+    if artifacts_gnn is not None and gnn2d_c13 is not None and frag_keys:
+        gnn_list = gnn2d_c13.predict_gnn2d_mols(
+            artifacts_gnn, [frag_can_mol[k] for k in frag_keys], batch_size=max(64, batch_size)
+        )
+        for fkey, gp in zip(frag_keys, gnn_list):
+            frag_gnn_preds[fkey] = gp
+
+    # Optional WL-HOSE local environment OOD rarity & IQR lookup on ALL unique fragments
+    frag_hose_preds: Dict[str, Dict[int, Dict[str, float]]] = {}
+    if hose_lookup is not None and frag_keys:
+        for fkey in frag_keys:
+            frag_hose_preds[fkey] = hose_lookup.query_mol(frag_can_mol[fkey])
+
     # Step 2: Embed unique fragments (primary -> logged 3D retry), optionally parallelized via threads
-    # (RDKit C++ ETKDG + MMFF/UFF release the GIL; deterministic per-fragment seeds guarantee identical results).
     embed_workers = int(cfg.get("embed_workers", 8))
 
     def _embed_one(fkey: str) -> Tuple[str, List[dict], str | None, bool, str | None]:
@@ -685,16 +1116,21 @@ def predict_batch(
             ff_max_iters=ff_max_iters,
             time_budget_s=embed_time_budget_s,
             adaptive_conformers=adaptive_conformers,
+            prune_rms_thresh=prune_rms_thresh,
+            mmff_variant=mmff_variant,
         )
         if recs:
             return fkey, recs, None, False, None
         retry_log = f"[RETRY-3D] frag={fkey[:60]} primary_err={err}"
-        recs2, err2 = _embed_canonical_retry_3d(fmol, ff_max_iters=ff_max_iters)
+        recs2, err2 = _embed_canonical_retry_3d(
+            fmol, ff_max_iters=ff_max_iters, mmff_variant=mmff_variant
+        )
         if recs2:
             return fkey, recs2, None, True, retry_log
         return fkey, [], f"{err}->{err2}", True, retry_log
 
     frag_confs: Dict[str, List[dict]] = {}
+    frag_used_retry_or_raw: Dict[str, bool] = {}
     frag_embed_err: Dict[str, str] = {}
     if embed_workers > 1 and len(frag_keys) > 1:
         with ThreadPoolExecutor(max_workers=min(embed_workers, len(frag_keys))) as ex:
@@ -707,15 +1143,27 @@ def predict_batch(
             print(retry_log, file=sys.stderr, flush=True)
         if recs:
             frag_confs[fkey] = recs
+            is_raw = bool(used_retry) or all(r.get("energy_method") == "ETKDG_raw" for r in recs)
+            frag_used_retry_or_raw[fkey] = is_raw
             if used_retry:
                 stats["n_retry_3d_ok"] += 1
             else:
                 stats["n_primary_ok"] += 1
         else:
+            frag_used_retry_or_raw[fkey] = True
             frag_embed_err[fkey] = err or "embed_failed"
 
-    # Step 3: Batched neural inference on all embedded conformers
-    frag_peaks: Dict[str, List[List[float]]] = {}
+    # Step 3: Batched neural inference on all embedded conformers, then temp-aware Boltzmann agg
+    frag_temp_peaks: Dict[Tuple[str, float], List[List[float]]] = {}
+    needed_temps_by_fkey: Dict[str, set[float]] = {}
+    for row in rows:
+        qid = row["id"]
+        if qid in row_parse_err:
+            continue
+        tk = row_temp_k[qid]
+        for fkey in row_frags[qid]:
+            needed_temps_by_fkey.setdefault(fkey, set()).add(tk)
+
     embedded_keys = [k for k in frag_keys if k in frag_confs]
 
     if embedded_keys:
@@ -753,11 +1201,7 @@ def predict_batch(
             solvent_id=solvent_id,
             batch_size=batch_size,
         )
-        agg_c = _aggregate_conformer_df(
-            df_c, conformer_agg=conformer_agg, temperature_k=DEFAULT_BOLTZMANN_TEMPERATURE_K
-        )
-
-        agg_q: Dict[int, Dict[int, Dict[str, float]]] = {}
+        df_q = None
         if artifacts_q is not None:
             df_q, fails_q, drop_q = _predict_single_artifact_batch(
                 artifacts_q,
@@ -768,70 +1212,161 @@ def predict_batch(
                 solvent_id=solvent_id,
                 batch_size=batch_size,
             )
-            agg_q = _aggregate_conformer_df(
-                df_q, conformer_agg=conformer_agg, temperature_k=DEFAULT_BOLTZMANN_TEMPERATURE_K
+        df_c_ft = None
+        if artifacts_c_ft is not None and ft_blend_weight > 0.0:
+            df_c_ft, _, _ = _predict_single_artifact_batch(
+                artifacts_c_ft,
+                mols_ready,
+                smiles_ready,
+                mol_ids,
+                extra_cols,
+                solvent_id=solvent_id,
+                batch_size=batch_size,
+            )
+        df_q_ft = None
+        if artifacts_q_ft is not None and ft_blend_weight > 0.0:
+            df_q_ft, _, _ = _predict_single_artifact_batch(
+                artifacts_q_ft,
+                mols_ready,
+                smiles_ready,
+                mol_ids,
+                extra_cols,
+                solvent_id=solvent_id,
+                batch_size=batch_size,
             )
 
+        # Group mids by temperature_K so each unique temperature gets exact Boltzmann weights
+        mids_by_temp: Dict[float, List[int]] = {}
         for mid, fkey in key_by_mid.items():
-            atoms_c = agg_c.get(mid)
-            atoms_q = agg_q.get(mid) if artifacts_q is not None else None
-            if not atoms_c:
-                frag_embed_err[fkey] = "neural_guard_dropped"
-                continue
-            if artifacts_q is not None and not atoms_q:
-                # If CSP5q dropped but CSP5-13C succeeded, fall back to constant radius on CSP5-13C and log to stderr
-                print(
-                    f"[WARN-Q-FALLBACK] frag={fkey[:60]} csp5q dropped; using const_radius_ppm={const_radius_ppm}",
-                    file=sys.stderr,
-                    flush=True,
+            for tk in needed_temps_by_fkey.get(fkey, {DEFAULT_BOLTZMANN_TEMPERATURE_K}):
+                mids_by_temp.setdefault(tk, []).append(mid)
+
+        for tk, mids_list in sorted(mids_by_temp.items()):
+            mid_set = set(mids_list)
+            sub_c = df_c if len(mid_set) == len(embedded_keys) else df_c[df_c["molecule_id"].isin(mid_set)]
+            agg_c = _aggregate_conformer_df(sub_c, conformer_agg=conformer_agg, temperature_k=tk)
+            agg_q: Dict[int, Dict[int, Dict[str, float]]] = {}
+            if df_q is not None:
+                sub_q = df_q if len(mid_set) == len(embedded_keys) else df_q[df_q["molecule_id"].isin(mid_set)]
+                agg_q = _aggregate_conformer_df(sub_q, conformer_agg=conformer_agg, temperature_k=tk)
+            agg_c_ft: Dict[int, Dict[int, Dict[str, float]]] = {}
+            if df_c_ft is not None:
+                sub_cf = df_c_ft if len(mid_set) == len(embedded_keys) else df_c_ft[df_c_ft["molecule_id"].isin(mid_set)]
+                agg_c_ft = _aggregate_conformer_df(sub_cf, conformer_agg=conformer_agg, temperature_k=tk)
+            agg_q_ft: Dict[int, Dict[int, Dict[str, float]]] = {}
+            if df_q_ft is not None:
+                sub_qf = df_q_ft if len(mid_set) == len(embedded_keys) else df_q_ft[df_q_ft["molecule_id"].isin(mid_set)]
+                agg_q_ft = _aggregate_conformer_df(sub_qf, conformer_agg=conformer_agg, temperature_k=tk)
+
+            for mid in mids_list:
+                fkey = key_by_mid[mid]
+                atoms_c = agg_c.get(mid)
+                atoms_q = agg_q.get(mid) if df_q is not None else None
+                atoms_cf = agg_c_ft.get(mid) if df_c_ft is not None else None
+                atoms_qf = agg_q_ft.get(mid) if df_q_ft is not None else None
+                atoms_g = frag_gnn_preds.get(fkey)
+                if not atoms_c and not atoms_g:
+                    frag_embed_err[fkey] = "neural_guard_dropped"
+                    continue
+                if df_q is not None and not atoms_q and atoms_g is None:
+                    print(
+                        f"[WARN-Q-FALLBACK] frag={fkey[:60]} csp5q dropped; using const_radius_ppm={const_radius_ppm}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+                shifts, radii, n_rep = _merge_and_guard_atom_predictions(
+                    rep_mol_by_mid[mid],
+                    atoms_c or {},
+                    atoms_q,
+                    prior_cfg=prior_cfg,
+                    center_mode=center_mode,
+                    blend_weight=blend_weight,
+                    radius_mode=radius_mode,
+                    q_scale=q_scale,
+                    q_floor_ppm=q_floor_ppm,
+                    const_radius_ppm=const_radius_ppm,
+                    atoms_c_ft=atoms_cf,
+                    atoms_q_ft=atoms_qf,
+                    ft_blend_weight=ft_blend_weight,
+                    atoms_gnn=atoms_g,
+                    atoms_hose=frag_hose_preds.get(fkey),
+                    dist_unk=frag_dist_unk.get(fkey),
+                    dist_chg=frag_dist_chg.get(fkey),
+                    is_retry_or_raw=frag_used_retry_or_raw.get(fkey, False),
+                    gnn_routing=gnn_routing,
+                    calibrator=calibrator,
+                )
+                if n_rep > 0:
+                    stats["n_atom_guard_repaired"] += n_rep
+                    print(
+                        f"[WARN-ATOM-GUARD] frag={fkey[:60]} temp={tk} repaired={n_rep}/{len(shifts)} out-of-range atom(s)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+                frag_temp_peaks[(fkey, tk)] = aggregate_carbon_peaks(
+                    rep_mol_by_mid[mid],
+                    shifts,
+                    radii,
+                    dedup_symmetry=dedup_symmetry,
+                    protect_amide_rotation=protect_amide,
+                    protect_cyclic_amide=protect_cyclic_amide,
+                    sym_split_guard_ppm=sym_guard,
+                    merge_threshold_ppm=merge_tau,
+                    max_peaks=MAX_PEAKS,
                 )
 
-            shifts: Dict[int, float] = {}
-            radii: Dict[int, float] = {}
-            for ai, info_c in atoms_c.items():
-                sc = info_c["shift"]
-                if center_mode == "csp5" or atoms_q is None or ai not in atoms_q:
-                    s_val = sc
-                elif center_mode == "csp5q":
-                    s_val = atoms_q[ai]["shift"]
-                elif center_mode == "blend":
-                    s_val = blend_weight * sc + (1.0 - blend_weight) * atoms_q[ai]["shift"]
-                else:
-                    raise ValueError(f"Unknown center_mode: {center_mode}")
-
-                if radius_mode == "constant" or atoms_q is None or ai not in atoms_q:
-                    r_val = const_radius_ppm
-                elif radius_mode == "csp5q_half_q90":
-                    r_val = max(q_floor_ppm, q_scale * atoms_q[ai]["q_rad"])
-                elif radius_mode == "csp5q_max_q90":
-                    r_val = max(q_floor_ppm, q_scale * atoms_q[ai]["q_max_rad"])
-                else:
-                    raise ValueError(f"Unknown radius_mode: {radius_mode}")
-
-                shifts[ai] = s_val
-                radii[ai] = r_val
-
-            frag_peaks[fkey] = aggregate_carbon_peaks(
-                rep_mol_by_mid[mid],
+    # Step 3b: Rescue any 3D-failed fragment directly with 2D ChemNMR2DNet (zero coarse prior fallback!)
+    for fkey in frag_keys:
+        if fkey in frag_gnn_preds and not any((fkey, tk) in frag_temp_peaks for tk in needed_temps_by_fkey.get(fkey, set())):
+            mol_2d = frag_can_mol[fkey]
+            shifts, radii, _ = _merge_and_guard_atom_predictions(
+                mol_2d,
+                {},
+                None,
+                prior_cfg=prior_cfg,
+                center_mode=center_mode,
+                blend_weight=blend_weight,
+                radius_mode=radius_mode,
+                q_scale=q_scale,
+                q_floor_ppm=q_floor_ppm,
+                const_radius_ppm=const_radius_ppm,
+                atoms_gnn=frag_gnn_preds[fkey],
+                atoms_hose=frag_hose_preds.get(fkey),
+                dist_unk=frag_dist_unk.get(fkey),
+                dist_chg=frag_dist_chg.get(fkey),
+                is_retry_or_raw=True,
+                gnn_routing=gnn_routing,
+                calibrator=calibrator,
+            )
+            pks_2d = aggregate_carbon_peaks(
+                mol_2d,
                 shifts,
                 radii,
                 dedup_symmetry=dedup_symmetry,
                 protect_amide_rotation=protect_amide,
+                protect_cyclic_amide=protect_cyclic_amide,
                 sym_split_guard_ppm=sym_guard,
                 merge_threshold_ppm=merge_tau,
                 max_peaks=MAX_PEAKS,
             )
+            for tk in needed_temps_by_fkey.get(fkey, {DEFAULT_BOLTZMANN_TEMPERATURE_K}):
+                frag_temp_peaks[(fkey, tk)] = pks_2d
+            stats["n_gnn2d_only"] += 1
+            print(f"[RESCUE-2D-GNN] frag={fkey[:60]} 3D_err={frag_embed_err.get(fkey)}", file=sys.stderr, flush=True)
 
     # Step 4: Formal declared prior fallback ONLY for unresolved fragments / parse errors (logged to stderr)
+    frag_fallback_peaks: Dict[str, List[List[float]]] = {}
     for fkey in frag_keys:
-        if fkey not in frag_peaks:
+        if not any((fkey, tk) in frag_temp_peaks for tk in needed_temps_by_fkey.get(fkey, set())):
             reason = frag_embed_err.get(fkey, "unknown_failure")
             print(
                 f"[FALLBACK-PRIOR] frag={fkey[:60]} reason={reason}",
                 file=sys.stderr,
                 flush=True,
             )
-            frag_peaks[fkey] = _prior_fallback_peaks(frag_mol_by_key.get(fkey), prior_cfg)
+            frag_fallback_peaks[fkey] = _prior_fallback_peaks(frag_mol_by_key.get(fkey), prior_cfg)
             stats["n_prior_fallback"] += 1
 
     # Step 5: Assemble exact per-ID output covering 100% of inputs
@@ -848,9 +1383,13 @@ def predict_batch(
             stats["n_prior_fallback"] += 1
             continue
 
+        tk = row_temp_k[qid]
         combined: List[List[float]] = []
         for fkey in row_frags[qid]:
-            combined.extend(frag_peaks[fkey])
+            pks = frag_temp_peaks.get((fkey, tk))
+            if pks is None:
+                pks = frag_fallback_peaks[fkey]
+            combined.extend(pks)
         if len(row_frags[qid]) > 1 and merge_tau > 0.0:
             merged_pairs = merge_close_peaks([(p[0], p[1]) for p in combined], merge_tau)
             predictions[qid] = _cap_and_sanitize_peaks(merged_pairs, max_peaks=MAX_PEAKS)
@@ -883,6 +1422,61 @@ def _load_inputs(inputs_path: Path) -> List[Dict[str, Any]]:
     return rows
 
 
+def load_solution_assets(sol_dir: Path, cfg: Dict[str, Any], device: str) -> Dict[str, Any]:
+    """Strictly load all declared model weights, HOSE lookup, and radius calibrator (hard-fails if missing)."""
+    preproc_path = sol_dir / cfg["preprocessor_relpath"]
+    csp5_path = sol_dir / cfg["csp5_weights_relpath"]
+    artifacts_c = _load_local_csp5_artifacts(csp5_path, preproc_path, device=device)
+
+    artifacts_q = None
+    if bool(cfg.get("use_csp5q", False)):
+        artifacts_q = _load_local_csp5_artifacts(sol_dir / cfg["csp5q_weights_relpath"], preproc_path, device=device)
+
+    artifacts_c_ft = None
+    if cfg.get("csp5_ft_weights_relpath"):
+        artifacts_c_ft = _load_local_csp5_artifacts(sol_dir / cfg["csp5_ft_weights_relpath"], preproc_path, device=device)
+
+    artifacts_q_ft = None
+    if cfg.get("csp5q_ft_weights_relpath"):
+        artifacts_q_ft = _load_local_csp5_artifacts(sol_dir / cfg["csp5q_ft_weights_relpath"], preproc_path, device=device)
+
+    artifacts_gnn = None
+    if bool(cfg.get("use_gnn2d", False)):
+        if gnn2d_c13 is None:
+            raise RuntimeError("config enables use_gnn2d=true but gnn2d_c13 module could not be imported")
+        rel_list = cfg.get("gnn2d_weights_relpaths") or []
+        if not rel_list:
+            raise ValueError("config enables use_gnn2d=true but gnn2d_weights_relpaths is empty")
+        artifacts_gnn = gnn2d_c13.load_gnn2d_artifacts([sol_dir / rel for rel in rel_list], device=device)
+
+    hose_lookup = None
+    if bool(cfg.get("use_hose", False)):
+        if hose_c13 is None:
+            raise RuntimeError("config enables use_hose=true but hose_c13 module could not be imported")
+        hose_rel = cfg.get("hose_relpath")
+        if not hose_rel:
+            raise ValueError("config enables use_hose=true but hose_relpath is missing")
+        hose_lookup = hose_c13.HOSELookup.load(sol_dir / hose_rel)
+
+    calibrator = None
+    if str(cfg.get("radius_mode", "")) == "pinball_calibrator":
+        cal_rel = cfg.get("calibrator_relpath")
+        if not cal_rel:
+            raise ValueError("radius_mode='pinball_calibrator' requires calibrator_relpath")
+        cal_path = _require_regular_file(sol_dir / cal_rel, "radius calibrator")
+        calibrator = json.loads(cal_path.read_text(encoding="utf-8"))
+
+    return {
+        "artifacts_c": artifacts_c,
+        "artifacts_q": artifacts_q,
+        "artifacts_c_ft": artifacts_c_ft,
+        "artifacts_q_ft": artifacts_q_ft,
+        "artifacts_gnn": artifacts_gnn,
+        "hose_lookup": hose_lookup,
+        "calibrator": calibrator,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     t_start = time.perf_counter()
     _pin_deterministic_rng(0)
@@ -892,6 +1486,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     source.add_argument("--inputs", help="Direct JSONL inputs path for local testing")
     parser.add_argument("--output", default="/root/code/predictions.json")
     parser.add_argument("--solution-dir", default=str(Path(__file__).resolve().parent))
+    parser.add_argument("--device", default=None, help="Override config device (auto|cpu|cuda)")
     args = parser.parse_args(argv)
 
     sol_dir = Path(args.solution_dir).resolve()
@@ -906,20 +1501,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     if num_threads > 0:
         torch.set_num_threads(num_threads)
 
-    device = str(cfg.get("device", "cpu"))
-    preproc_path = sol_dir / cfg["preprocessor_relpath"]
-    csp5_path = sol_dir / cfg["csp5_weights_relpath"]
+    device_req = args.device or os.environ.get("NMR_DEVICE") or str(cfg.get("device", "cpu"))
+    device = _resolve_device(device_req)
+    gpu_info = f" ({torch.cuda.get_device_name(0)})" if device == "cuda" and torch.cuda.is_available() else ""
 
-    # Hard fail immediately if any declared model weight fails to load
-    artifacts_c = _load_local_csp5_artifacts(csp5_path, preproc_path, device=device)
-    artifacts_q = None
-    if bool(cfg.get("use_csp5q", False)):
-        csp5q_path = sol_dir / cfg["csp5q_weights_relpath"]
-        artifacts_q = _load_local_csp5_artifacts(csp5q_path, preproc_path, device=device)
+    # Hard fail immediately if any declared model weight/asset fails to load
+    assets = load_solution_assets(sol_dir, cfg, device=device)
 
     t_loaded = time.perf_counter() - t_start
     print(
-        f"Loaded CSP5 assets in {t_loaded:.2f}s (device={device}, use_csp5q={artifacts_q is not None})",
+        f"Loaded assets in {t_loaded:.2f}s (device={device}{gpu_info}, "
+        f"csp5q={assets['artifacts_q'] is not None}, ft={assets['artifacts_c_ft'] is not None}, "
+        f"gnn2d={assets['artifacts_gnn'].num_folds if assets['artifacts_gnn'] is not None else 0}, "
+        f"hose={assets['hose_lookup'] is not None}, cal={assets['calibrator'] is not None})",
         file=sys.stderr,
         flush=True,
     )
@@ -945,8 +1539,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         rows,
         cfg=cfg,
         prior_cfg=prior_cfg,
-        artifacts_c=artifacts_c,
-        artifacts_q=artifacts_q,
+        **assets,
     )
 
     payload_text = json.dumps(predictions, allow_nan=False, separators=(",", ":")) + "\n"
